@@ -1,10 +1,24 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="dark">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>vite-app</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#000000" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <title>Sensr</title>
+    <script>
+      (function () {
+        var t = localStorage.getItem("sensr-theme") || localStorage.getItem("sysmon-theme") || "dark";
+        var r = document.documentElement;
+        r.classList.remove("dark", "oled");
+        if (t === "dark") r.classList.add("dark");
+        if (t === "oled") r.classList.add("dark", "oled");
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
