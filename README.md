@@ -11,7 +11,9 @@ One `~1.6 MB` executable · `~4 MB` RAM · Runs on your PC, opens on any tablet 
 
 <br />
 
-![Sensr Panel Mode](docs/panel.png)
+![Sensr Interactive Demo](docs/demo.webp)
+
+<sub>Panel mode · 120fps volume fader · Dynamic Pill · iOS-style drag-swap &amp; elastic resize · 12 widgets · Dark / OLED / Light · Full analytics · LAN QR setup</sub>
 
 </div>
 
@@ -30,26 +32,6 @@ Turn an old tablet or phone under your monitor into a crisp, zero-chrome hardwar
 - **LAN QR code & Windows System Tray** — right-click the tray icon to open the dashboard, show a scannable Wi-Fi QR code (automatically skips VPN tunnels), copy the LAN URL, or toggle *Start with Windows*.
 - **AMD, Intel & NVIDIA support** — auto-detects CPU/GPU sensors, fans, NVMe/DDR5 temps, per-core clocks, top CPU/RAM processes, thermal spikes (`≥ 70 °C`), and multi-day CSV history (`Live / 1h / 24h / 7d / 30d`).
 - **Dark, Pure Black OLED & Light themes** — plus PWA manifest for full-screen installation on tablets.
-
----
-
-## Screenshots
-
-<table>
-  <tr>
-    <td><img src="docs/edit-mode.png" alt="Edit Mode" /></td>
-    <td><img src="docs/full.png" alt="Full Analytics Mode" /></td>
-  </tr>
-  <tr>
-    <td align="center"><sub><b>Edit Mode</b> — 12×6 elastic grid, drag-swap, corner resize, live sync</sub></td>
-    <td align="center"><sub><b>Full Mode</b> — KPI cards, thermal/power charts, processes, spikes, per-core clocks, all sensors</sub></td>
-  </tr>
-</table>
-
-<p align="center">
-  <img src="docs/qr.png" alt="LAN QR Code" width="520" /><br />
-  <sub><b>One-scan tablet setup</b> — open <code>Show LAN QR Code</code> from the tray or Dynamic Pill</sub>
-</p>
 
 ---
 
