@@ -20,26 +20,42 @@ fn collect_files(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
     }
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let dist_dir = manifest_dir.join("..").join("dist");
+    let probe_bin = manifest_dir
+        .join("..")
+        .join("probe")
+        .join("publish")
+        .join("sensr-probe.exe");
+
     println!("cargo:rerun-if-changed={}", dist_dir.display());
+    println!("cargo:rerun-if-changed={}", probe_bin.display());
     println!(
         "cargo:rerun-if-changed={}",
         manifest_dir.join("assets").join("sensr.ico").display()
     );
 
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+
+    // 1. Embed dist/ static assets
     let mut files = Vec::new();
     if dist_dir.is_dir() {
         collect_files(&dist_dir, &dist_dir, &mut files);
     }
-
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let mut code = String::from("pub static EMBEDDED_FILES: &[(&str, &[u8])] = &[\n");
     for (rel, full) in &files {
         let abs = fs::canonicalize(full).unwrap_or_else(|_| full.clone());
         let abs_str = abs.to_string_lossy().replace('\\', "/");
-        // Strip extended-length \\?\ prefix if present
         let clean_abs = abs_str.strip_prefix("//?/").unwrap_or(&abs_str);
         println!("cargo:rerun-if-changed={}", clean_abs);
         code.push_str(&format!(
@@ -49,6 +65,23 @@ fn main() {
     code.push_str("];\n");
     fs::write(out_dir.join("embedded_dist.rs"), code).expect("write embedded_dist.rs");
 
+    // 2. Embed headless sensr-probe.exe with content hash tag
+    let probe_code = if probe_bin.is_file() {
+        let bytes = fs::read(&probe_bin).expect("read sensr-probe.exe");
+        let tag = format!("{:012x}", fnv1a_64(&bytes) & 0xffff_ffff_ffff);
+        let abs = fs::canonicalize(&probe_bin).unwrap_or_else(|_| probe_bin.clone());
+        let abs_str = abs.to_string_lossy().replace('\\', "/");
+        let clean_abs = abs_str.strip_prefix("//?/").unwrap_or(&abs_str);
+        format!(
+            "pub const EMBEDDED_PROBE_TAG: &str = {tag:?};\npub static EMBEDDED_PROBE: &[u8] = include_bytes!({clean_abs:?});\n"
+        )
+    } else {
+        "pub const EMBEDDED_PROBE_TAG: &str = \"none\";\npub static EMBEDDED_PROBE: &[u8] = &[];\n"
+            .to_string()
+    };
+    fs::write(out_dir.join("embedded_probe.rs"), probe_code).expect("write embedded_probe.rs");
+
+    // 3. Embed Windows application icon & version metadata
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let ico = manifest_dir.join("assets").join("sensr.ico");
         if ico.exists() {
@@ -57,7 +90,7 @@ fn main() {
             res.set("ProductName", "Sensr");
             res.set(
                 "FileDescription",
-                "Sensr — Lightweight Hardware Monitor & Desk Companion",
+                "Sensr - Standalone Hardware Monitor & Desk Companion",
             );
             res.set("InternalName", "sensr");
             res.set("OriginalFilename", "sensr.exe");

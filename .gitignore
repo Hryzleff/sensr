@@ -3,6 +3,9 @@ node_modules/
 dist/
 dist-ssr/
 server/target/
+probe/bin/
+probe/obj/
+probe/publish/
 *.exe
 
 # Runtime user data

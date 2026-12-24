@@ -2,6 +2,7 @@
 
 mod audio;
 mod media;
+mod probe;
 mod sysinfo;
 mod tray;
 
@@ -9,10 +10,11 @@ include!(concat!(env!("OUT_DIR"), "/embedded_dist.rs"));
 
 use audio::{AudioHub, AudioState};
 use media::{MediaHub, MediaState};
+use probe::ProbeManager;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Component, Path, PathBuf};
@@ -26,7 +28,6 @@ use sysinfo::{
 
 const HOST: &str = "0.0.0.0";
 const DEFAULT_PORT: u16 = 3845;
-const LHM_ADDR: &str = "127.0.0.1:8085";
 const MAX_LIVE_POINTS: usize = 300;
 
 // --- Win32 FFI for process RAM, Working Set trimming & local timestamps ---
@@ -74,6 +75,13 @@ unsafe extern "system" {
     fn SetProcessWorkingSetSize(process: isize, min_ws: usize, max_ws: usize) -> i32;
     fn SystemTimeToFileTime(st: *const SystemTimeWin, ft: *mut FileTimeWin) -> i32;
     fn LocalFileTimeToFileTime(local_ft: *const FileTimeWin, utc_ft: *mut FileTimeWin) -> i32;
+    fn GetLocalTime(st: *mut SystemTimeWin);
+}
+
+fn today_ymd_string() -> String {
+    let mut st = unsafe { std::mem::zeroed::<SystemTimeWin>() };
+    unsafe { GetLocalTime(&mut st) };
+    format!("{:04}-{:02}-{:02}", st.year, st.month, st.day)
 }
 
 fn trim_working_set() {
@@ -139,25 +147,6 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-// --- Typed LHM JSON node (avoids heavy serde_json::Value tree allocations!) ---
-#[derive(Deserialize)]
-struct LhmNode {
-    #[serde(rename = "Text", default)]
-    text: String,
-    #[serde(rename = "SensorId", default)]
-    sensor_id: String,
-    #[serde(rename = "Value", default)]
-    value: String,
-    #[serde(rename = "Min", default)]
-    min: String,
-    #[serde(rename = "Max", default)]
-    max: String,
-    #[serde(rename = "ImageURL", default)]
-    image_url: String,
-    #[serde(rename = "Children", default)]
-    children: Vec<LhmNode>,
-}
-
 // --- Data Structures ---
 #[derive(Clone, Debug)]
 struct FlatSensor {
@@ -168,7 +157,6 @@ struct FlatSensor {
     value: Option<f64>,
     min: Option<f64>,
     max: Option<f64>,
-    raw: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -328,8 +316,9 @@ struct HealthResponse {
     rss_mb: f64,
     heap_mb: f64,
     sse_clients: usize,
-    lhm_url: String,
-    lhm_ok: bool,
+    probe_ok: bool,
+    elevated: bool,
+    pawnio_installed: bool,
     last_error: Option<String>,
     lan_url: String,
     port: u16,
@@ -488,99 +477,10 @@ struct AudioCmdBody {
     mic_mute: Option<bool>,
 }
 
-// --- LHM Parsing ---
-fn parse_num_str(s: &str) -> Option<f64> {
-    if s.is_empty() {
-        return None;
-    }
-    let mut started = false;
-    let mut buf = [0u8; 24];
-    let mut len = 0usize;
-    let mut has_dot = false;
-    for b in s.bytes() {
-        if !started {
-            if b == b'-' || b.is_ascii_digit() {
-                started = true;
-                buf[len] = b;
-                len += 1;
-            }
-        } else if b.is_ascii_digit() {
-            if len < buf.len() {
-                buf[len] = b;
-                len += 1;
-            }
-        } else if b == b'.' || b == b',' {
-            if !has_dot && len < buf.len() {
-                has_dot = true;
-                buf[len] = b'.';
-                len += 1;
-            } else {
-                break;
-            }
-        } else {
-            break;
-        }
-    }
-    if len == 0 || (len == 1 && buf[0] == b'-') {
-        return None;
-    }
-    std::str::from_utf8(&buf[..len])
-        .ok()?
-        .parse::<f64>()
-        .ok()
-        .filter(|n| n.is_finite())
-}
-
-fn parse_speed_mbps(raw: &str, val: Option<f64>) -> f64 {
-    let Some(v) = val else { return 0.0 };
-    let lower = raw.to_ascii_lowercase();
-    let bytes_per_sec = if lower.contains("gb/s") {
-        v * 1024.0 * 1024.0 * 1024.0
-    } else if lower.contains("mb/s") {
-        v * 1024.0 * 1024.0
-    } else if lower.contains("kb/s") {
-        v * 1024.0
-    } else {
-        v
-    };
-    round2((bytes_per_sec * 8.0) / 1_000_000.0)
-}
-
-fn flatten_lhm_node(node: LhmNode, hardware: &str, out: &mut Vec<FlatSensor>) {
-    let next_hw = if node.image_url.contains("cpu")
-        || node.image_url.contains("ati")
-        || node.image_url.contains("nvidia")
-        || node.image_url.contains("mainboard")
-        || node.image_url.contains("ram")
-        || node.image_url.contains("hdd")
-        || node.image_url.contains("chip")
-        || node.image_url.contains("nic")
-    {
-        node.text.as_str()
-    } else {
-        hardware
-    };
-
-    if !node.sensor_id.is_empty() {
-        let id_lower = node.sensor_id.to_ascii_lowercase();
-        let val = parse_num_str(&node.value);
-        let min = parse_num_str(&node.min);
-        let max = parse_num_str(&node.max);
-        out.push(FlatSensor {
-            id: node.sensor_id,
-            id_lower,
-            name: node.text.clone(),
-            hardware: next_hw.to_string(),
-            value: val,
-            min,
-            max,
-            raw: node.value,
-        });
-    }
-
-    for child in node.children {
-        flatten_lhm_node(child, next_hw, out);
-    }
+// --- Sensor Helpers ---
+fn bytes_per_sec_to_mbps(val: Option<f64>) -> f64 {
+    let bytes = val.unwrap_or(0.0).max(0.0);
+    round2((bytes * 8.0) / 1_000_000.0)
 }
 
 fn is_plain_core_clock(name: &str) -> bool {
@@ -732,10 +632,8 @@ fn extract_network(sensors: &[FlatSensor]) -> NetworkInfo {
 
     NetworkInfo {
         adapter: down.hardware.clone(),
-        down_mbps: parse_speed_mbps(&down.raw, down.value),
-        up_mbps: up
-            .map(|u| parse_speed_mbps(&u.raw, u.value))
-            .unwrap_or(0.0),
+        down_mbps: bytes_per_sec_to_mbps(down.value),
+        up_mbps: up.map(|u| bytes_per_sec_to_mbps(u.value)).unwrap_or(0.0),
         down_total_gb: down_tot.and_then(|s| s.value).map(round1),
         up_total_gb: up_tot.and_then(|s| s.value).map(round1),
     }
@@ -1030,6 +928,7 @@ fn build_snapshot(
         ts,
         hardware: HardwareInfo {
             cpu: cpu_tctl
+                .or(cpu_load)
                 .map(|s| s.hardware.clone())
                 .filter(|h| !h.is_empty())
                 .unwrap_or_else(|| "CPU".to_string()),
@@ -1056,43 +955,7 @@ fn build_snapshot(
     }
 }
 
-fn fetch_lhm_flat() -> Result<Vec<FlatSensor>, String> {
-    let mut stream =
-        TcpStream::connect_timeout(&LHM_ADDR.parse().unwrap(), Duration::from_millis(1500))
-            .map_err(|e| format!("LHM connect: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
-
-    stream
-        .write_all(b"GET /data.json HTTP/1.0\r\nHost: 127.0.0.1:8085\r\nConnection: close\r\n\r\n")
-        .map_err(|e| format!("LHM write: {e}"))?;
-
-    let mut raw = Vec::with_capacity(96 * 1024);
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("LHM read: {e}"))?;
-
-    let body_start = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| i + 4)
-        .ok_or_else(|| "LHM invalid HTTP response".to_string())?;
-
-    let status_line =
-        std::str::from_utf8(&raw[..raw.iter().position(|&b| b == b'\r').unwrap_or(0)])
-            .unwrap_or("");
-    if !status_line.contains("200") {
-        return Err(format!("LHM status: {status_line}"));
-    }
-
-    let root: LhmNode =
-        serde_json::from_slice(&raw[body_start..]).map_err(|e| format!("LHM JSON: {e}"))?;
-    let mut flat = Vec::with_capacity(280);
-    flatten_lhm_node(root, "", &mut flat);
-    Ok(flat)
-}
-
-// --- Bounded CSV History Cache (auto-evicts after 60s idle to keep RAM tiny) ---
+// --- Bounded Compact History CSV Cache (auto-evicts after 60s idle) ---
 struct CachedCsv {
     mtime_secs: u64,
     size: u64,
@@ -1122,18 +985,33 @@ impl CsvCache {
     }
 }
 
-fn parse_csv_ts(s: &str) -> Option<i64> {
-    let t = s.trim();
-    let (date_part, time_part) = t.split_once(' ')?;
-    let mut dp = date_part.split('/');
-    let month: u16 = dp.next()?.parse().ok()?;
-    let day: u16 = dp.next()?.parse().ok()?;
-    let year: u16 = dp.next()?.parse().ok()?;
-    let mut tp = time_part.split(':');
-    let hour: u16 = tp.next()?.parse().ok()?;
-    let min: u16 = tp.next()?.parse().ok()?;
-    let sec: u16 = tp.next()?.parse().ok()?;
-    local_ymd_hms_to_unix_ms(year, month, day, hour, min, sec)
+fn fmt_opt_f64(v: Option<f64>) -> String {
+    match v {
+        Some(n) if n.is_finite() => format!("{n:.1}"),
+        _ => String::new(),
+    }
+}
+
+fn append_history_point(history_dir: &Path, pt: &ChartPoint) {
+    let file_path = history_dir.join(format!("{}.csv", today_ymd_string()));
+    let needs_header = fs::metadata(&file_path).map(|m| m.len() == 0).unwrap_or(true);
+    let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&file_path) else {
+        return;
+    };
+    if needs_header {
+        let _ = writeln!(f, "ts,cpu_tctl,cpu_ccd,cpu_power,cpu_load,gpu_core,gpu_hotspot");
+    }
+    let _ = writeln!(
+        f,
+        "{},{},{},{},{},{},{}",
+        pt.ts,
+        fmt_opt_f64(pt.cpu_tctl),
+        fmt_opt_f64(pt.cpu_ccd),
+        fmt_opt_f64(pt.cpu_power),
+        fmt_opt_f64(pt.cpu_load),
+        fmt_opt_f64(pt.gpu_core),
+        fmt_opt_f64(pt.gpu_hotspot),
+    );
 }
 
 fn parse_csv_file(path: &Path, cache: &mut CsvCache) -> Vec<ChartPoint> {
@@ -1159,129 +1037,41 @@ fn parse_csv_file(path: &Path, cache: &mut CsvCache) -> Vec<ChartPoint> {
         return Vec::new();
     };
     let mut reader = BufReader::new(file);
-    let mut first = String::new();
-    if reader.read_line(&mut first).unwrap_or(0) == 0 {
+    let mut header = String::new();
+    if reader.read_line(&mut header).unwrap_or(0) == 0 {
         return Vec::new();
     }
-    let mut second = String::new();
-    let _ = reader.read_line(&mut second);
 
-    let ids: Vec<String> = first
-        .trim_end_matches(&['\r', '\n'][..])
-        .split(',')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .collect();
-    let names: Vec<String> = second
-        .trim_end_matches(&['\r', '\n'][..])
-        .split(',')
-        .map(|s| s.trim().trim_matches('"').to_ascii_lowercase())
-        .collect();
-    let name_at = |i: usize| names.get(i).map(|s| s.as_str()).unwrap_or("");
-
-    let idx_tctl = ids
-        .iter()
-        .enumerate()
-        .find(|(i, x)| {
-            is_cpu_id(x) && x.contains("/temperature/") && {
-                let n = name_at(*i);
-                n.contains("tctl") || n.contains("tdie") || n.contains("cpu package")
-            }
-        })
-        .or_else(|| {
-            ids.iter()
-                .enumerate()
-                .find(|(_, x)| is_cpu_id(x) && x.contains("/temperature/"))
-        })
-        .map(|(i, _)| i);
-
-    let idx_ccd = ids
-        .iter()
-        .enumerate()
-        .find(|(i, x)| {
-            Some(*i) != idx_tctl && is_cpu_id(x) && x.contains("/temperature/") && {
-                let n = name_at(*i);
-                n.contains("ccd") || n.contains("core average")
-            }
-        })
-        .map(|(i, _)| i);
-
-    let idx_power = ids
-        .iter()
-        .enumerate()
-        .find(|(i, x)| is_cpu_id(x) && x.contains("/power/") && name_at(*i).contains("package"))
-        .or_else(|| {
-            ids.iter()
-                .enumerate()
-                .find(|(_, x)| is_cpu_id(x) && x.contains("/power/"))
-        })
-        .map(|(i, _)| i);
-
-    let idx_load = ids
-        .iter()
-        .enumerate()
-        .find(|(i, x)| is_cpu_id(x) && x.contains("/load/") && name_at(*i).contains("total"))
-        .or_else(|| {
-            ids.iter()
-                .enumerate()
-                .find(|(_, x)| is_cpu_id(x) && x.contains("/load/"))
-        })
-        .map(|(i, _)| i);
-
-    let idx_gpu = ids
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(i, x)| x.contains("/gpu-") && x.contains("/temperature/") && name_at(*i).contains("gpu core"))
-        .or_else(|| {
-            ids.iter()
-                .enumerate()
-                .rev()
-                .find(|(_, x)| x.contains("/gpu-") && x.ends_with("/temperature/0"))
-        })
-        .map(|(i, _)| i);
-
-    let idx_gpu_hot = ids
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(i, x)| {
-            x.contains("/gpu-")
-                && x.contains("/temperature/")
-                && (name_at(*i).contains("hot spot") || name_at(*i).contains("hotspot"))
-        })
-        .map(|(i, _)| i);
-
-    let num_at = |parts: &[&str], i: Option<usize>| -> Option<f64> {
-        let s = parts.get(i?)?.trim();
-        if s.is_empty() {
+    let parse_f = |s: Option<&&str>| -> Option<f64> {
+        let t = s?.trim();
+        if t.is_empty() {
             return None;
         }
-        s.parse::<f64>().ok().filter(|v| v.is_finite()).map(round1)
+        t.parse::<f64>().ok().filter(|v| v.is_finite()).map(round1)
     };
 
     let mut rows = Vec::new();
     let mut line = String::new();
     while reader.read_line(&mut line).unwrap_or(0) > 0 {
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-        if !trimmed.is_empty() && !trimmed.starts_with(',') && !trimmed.starts_with("Time") {
+        if !trimmed.is_empty() {
             let parts: Vec<&str> = trimmed.split(',').collect();
-            if let Some(ts) = parts.first().and_then(|s| parse_csv_ts(s)) {
+            if let Some(ts) = parts.first().and_then(|s| s.trim().parse::<i64>().ok()) {
                 rows.push(ChartPoint {
                     ts,
-                    cpu_tctl: num_at(&parts, idx_tctl),
+                    cpu_tctl: parse_f(parts.get(1)),
                     cpu_tctl_peak: None,
-                    cpu_ccd: num_at(&parts, idx_ccd),
-                    cpu_power: num_at(&parts, idx_power),
-                    cpu_load: num_at(&parts, idx_load),
-                    gpu_core: num_at(&parts, idx_gpu),
-                    gpu_hotspot: num_at(&parts, idx_gpu_hot),
+                    cpu_ccd: parse_f(parts.get(2)),
+                    cpu_power: parse_f(parts.get(3)),
+                    cpu_load: parse_f(parts.get(4)),
+                    gpu_core: parse_f(parts.get(5)),
+                    gpu_hotspot: parse_f(parts.get(6)),
                 });
             }
         }
         line.clear();
     }
 
-    // Cap cache to 2 recent files
     if cache.entries.len() >= 2 {
         cache.entries.clear();
     }
@@ -1365,18 +1155,17 @@ fn downsample(rows: Vec<ChartPoint>, max_points: usize) -> Vec<ChartPoint> {
 }
 
 fn parse_filename_date_end_ms(name: &str) -> Option<i64> {
-    let prefix = "LibreHardwareMonitorLog-";
-    let rest = name.strip_prefix(prefix)?;
-    if rest.len() < 10 {
+    let stem = name.strip_suffix(".csv")?;
+    if stem.len() != 10 {
         return None;
     }
-    let year: u16 = rest[0..4].parse().ok()?;
-    let month: u16 = rest[5..7].parse().ok()?;
-    let day: u16 = rest[8..10].parse().ok()?;
+    let year: u16 = stem[0..4].parse().ok()?;
+    let month: u16 = stem[5..7].parse().ok()?;
+    let day: u16 = stem[8..10].parse().ok()?;
     local_ymd_hms_to_unix_ms(year, month, day, 23, 59, 59).map(|ms| ms + 86_400_000)
 }
 
-fn get_history(range_key: &str, lhm_dir: &Path, cache: &mut CsvCache) -> HistoryResponse {
+fn get_history(range_key: &str, history_dir: &Path, cache: &mut CsvCache) -> HistoryResponse {
     let span_ms: i64 = match range_key {
         "1h" => 3_600_000,
         "7d" => 7 * 86_400_000,
@@ -1385,16 +1174,14 @@ fn get_history(range_key: &str, lhm_dir: &Path, cache: &mut CsvCache) -> History
     };
     let cutoff = now_unix_ms() - span_ms;
 
-    let mut files: Vec<(String, PathBuf)> = fs::read_dir(lhm_dir)
+    let mut files: Vec<(String, PathBuf)> = fs::read_dir(history_dir)
         .ok()
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with("LibreHardwareMonitorLog-")
-                && name.to_ascii_lowercase().ends_with(".csv")
-            {
+            if name.len() == 14 && name.to_ascii_lowercase().ends_with(".csv") {
                 Some((name, e.path()))
             } else {
                 None
@@ -1460,10 +1247,12 @@ struct CachedProcs {
 struct AppState {
     started_at: Instant,
     port: u16,
+    elevated: bool,
     dist_override: Option<PathBuf>,
-    lhm_dir: PathBuf,
+    history_dir: PathBuf,
     layout_path: PathBuf,
     panel_layout: Mutex<Option<String>>,
+    probe: Mutex<ProbeManager>,
     live: Mutex<LiveState>,
     cond: Condvar,
     csv_cache: Mutex<CsvCache>,
@@ -1521,7 +1310,23 @@ fn broadcast_media(state: &AppState, media: &MediaState) {
 }
 
 fn collect_full_snapshot(state: &AppState) -> Result<Snapshot, String> {
-    let flat = fetch_lhm_flat()?;
+    let reading = state.probe.lock().unwrap().poll()?;
+    let flat: Vec<FlatSensor> = reading
+        .sensors
+        .into_iter()
+        .map(|s| {
+            let id_lower = s.id.to_ascii_lowercase();
+            FlatSensor {
+                id: s.id,
+                id_lower,
+                name: s.name,
+                hardware: s.hw,
+                value: Some(s.val),
+                min: s.min,
+                max: s.max,
+            }
+        })
+        .collect();
     let ts = now_unix_ms();
 
     // Sample processes every 2s to cut CPU & allocation overhead in half
@@ -1567,18 +1372,14 @@ fn spawn_poller(state: Arc<AppState>) {
         .stack_size(128 * 1024)
         .spawn(move || {
             let mut ticks_since_trim: u32 = 0;
+            let mut last_history_write = Instant::now() - Duration::from_secs(10);
             loop {
-                {
-                    let mut guard = state.live.lock().unwrap();
-                    while guard.clients == 0 {
-                        guard = state.cond.wait(guard).unwrap();
-                    }
-                }
-
                 let tick_start = Instant::now();
                 let res = collect_full_snapshot(&state);
+                let has_clients;
                 {
                     let mut guard = state.live.lock().unwrap();
+                    has_clients = guard.clients > 0;
                     guard.seq += 1;
                     match res {
                         Ok(snap) => {
@@ -1596,16 +1397,25 @@ fn spawn_poller(state: Arc<AppState>) {
                             while guard.buffer.len() > MAX_LIVE_POINTS {
                                 guard.buffer.pop_front();
                             }
-                            let payload = serde_json::json!({ "snapshot": &snap, "point": &pt });
-                            guard.last_event_frame =
-                                Some(format!("event: tick\ndata: {payload}\n\n"));
+                            if last_history_write.elapsed() >= Duration::from_secs(5) {
+                                append_history_point(&state.history_dir, &pt);
+                                last_history_write = Instant::now();
+                            }
+                            if has_clients {
+                                let payload =
+                                    serde_json::json!({ "snapshot": &snap, "point": &pt });
+                                guard.last_event_frame =
+                                    Some(format!("event: tick\ndata: {payload}\n\n"));
+                            }
                             guard.last_snapshot = Some(snap);
                             guard.last_error = None;
                         }
                         Err(e) => {
-                            let payload = serde_json::json!({ "ok": false, "error": &e });
-                            guard.last_event_frame =
-                                Some(format!("event: status\ndata: {payload}\n\n"));
+                            if has_clients {
+                                let payload = serde_json::json!({ "ok": false, "error": &e });
+                                guard.last_event_frame =
+                                    Some(format!("event: status\ndata: {payload}\n\n"));
+                            }
                             guard.last_error = Some(e);
                         }
                     }
@@ -1623,9 +1433,24 @@ fn spawn_poller(state: Arc<AppState>) {
                     }
                 }
 
+                // 1s cadence when a viewer is connected; 5s background cadence for history logging
+                let target = if has_clients {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(5)
+                };
                 let elapsed = tick_start.elapsed();
-                if elapsed < Duration::from_secs(1) {
-                    thread::sleep(Duration::from_secs(1) - elapsed);
+                if elapsed < target {
+                    let remain = target - elapsed;
+                    if has_clients {
+                        thread::sleep(remain);
+                    } else {
+                        // Wake immediately if a client connects while sleeping in 5s idle mode
+                        let guard = state.live.lock().unwrap();
+                        if guard.clients == 0 {
+                            let _ = state.cond.wait_timeout(guard, remain);
+                        }
+                    }
                 }
             }
         });
@@ -2090,6 +1915,23 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         false,
                     )
                 }
+                "/api/elevate" => {
+                    if !state.elevated {
+                        let _ = thread::Builder::new().name("elevate".into()).spawn(|| {
+                            thread::sleep(Duration::from_millis(120));
+                            tray::trigger_elevated_relaunch(false);
+                        });
+                    }
+                    write_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        "no-store",
+                        br#"{"ok":true}"#,
+                        keep_alive,
+                        false,
+                    )
+                }
                 _ => write_response(
                     &mut stream,
                     "404 Not Found",
@@ -2134,8 +1976,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     rss_mb: ws_mb,
                     heap_mb: priv_mb,
                     sse_clients: guard.clients,
-                    lhm_url: format!("http://{LHM_ADDR}/data.json"),
-                    lhm_ok: guard.last_error.is_none() && guard.last_snapshot.is_some(),
+                    probe_ok: guard.last_error.is_none() && guard.last_snapshot.is_some(),
+                    elevated: state.elevated,
+                    pawnio_installed: tray::is_pawnio_installed(),
                     last_error: guard.last_error.clone(),
                     lan_url: current_lan_url(state.port),
                     port: state.port,
@@ -2195,7 +2038,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     .map(|(_, v)| v)
                     .unwrap_or("24h");
                 let mut cache = state.csv_cache.lock().unwrap();
-                let hist = get_history(range, &state.lhm_dir, &mut cache);
+                let hist = get_history(range, &state.history_dir, &mut cache);
                 drop(cache);
                 let body = serde_json::to_vec(&hist).unwrap_or_default();
                 write_response(
@@ -2278,6 +2121,7 @@ fn resolve_data_dir(exe_dir: &Path) -> PathBuf {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    let elevating = args.iter().any(|a| a == "--elevating");
     let open_on_start = !args.iter().any(|a| a == "--silent" || a == "--no-open");
 
     let port: u16 = env::var("PORT")
@@ -2285,7 +2129,7 @@ fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_PORT);
 
-    let Some(_instance_mutex) = tray::ensure_single_instance(port) else {
+    let Some(_instance_mutex) = tray::ensure_single_instance(port, elevating) else {
         return;
     };
 
@@ -2310,30 +2154,40 @@ fn main() {
             }
         });
 
-    let lhm_dir = env::var("LHM_DIR").map(PathBuf::from).unwrap_or_else(|_| {
-        let local = env::var("LOCALAPPDATA").unwrap_or_default();
-        PathBuf::from(local)
-            .join("Programs")
-            .join("LibreHardwareMonitor")
-    });
-
     let data_dir = resolve_data_dir(&exe_dir);
+    let history_dir = data_dir.join("history");
+    let _ = fs::create_dir_all(&history_dir);
     let spikes_path = data_dir.join("spikes.json");
     let layout_path = data_dir.join("panel-layout.json");
     let initial_layout = load_saved_layout(&layout_path);
 
-    let Ok(listener) = TcpListener::bind((HOST, port)) else {
+    let bind_attempts = if elevating { 30 } else { 1 };
+    let mut listener = None;
+    for i in 0..bind_attempts {
+        match TcpListener::bind((HOST, port)) {
+            Ok(l) => {
+                listener = Some(l);
+                break;
+            }
+            Err(_) if i + 1 < bind_attempts => thread::sleep(Duration::from_millis(100)),
+            Err(_) => break,
+        }
+    }
+    let Some(listener) = listener else {
         tray::open_url(&format!("http://127.0.0.1:{port}"));
         return;
     };
 
+    let elevated = tray::is_elevated();
     let state = Arc::new(AppState {
         started_at: Instant::now(),
         port,
+        elevated,
         dist_override,
-        lhm_dir,
+        history_dir,
         layout_path,
         panel_layout: Mutex::new(initial_layout),
+        probe: Mutex::new(ProbeManager::new(&data_dir)),
         live: Mutex::new(LiveState {
             clients: 0,
             seq: 0,

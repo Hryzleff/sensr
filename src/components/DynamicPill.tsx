@@ -16,6 +16,7 @@ import {
   QrCodeIcon,
   RefreshCwIcon,
   RotateCcwIcon,
+  ShieldIcon,
   SparklesIcon,
   SunIcon,
 } from "lucide-react"
@@ -33,6 +34,7 @@ interface DynamicPillProps {
   onCycleTheme: () => void
   onToggleMode: () => void
   onOpenQr?: () => void
+  onElevate?: () => void
   // Panel mode controls
   editMode?: boolean
   onEnterEdit?: () => void
@@ -60,6 +62,7 @@ export function DynamicPill({
   onCycleTheme,
   onToggleMode,
   onOpenQr,
+  onElevate,
   editMode = false,
   onEnterEdit,
   onExitEdit,
@@ -456,6 +459,23 @@ export function DynamicPill({
                   )}
                 </Button>
               </>
+            )}
+
+            {/* Elevate button when running without admin rights */}
+            {health && !health.elevated && onElevate && (
+              <Button
+                variant="secondary"
+                size="sm"
+                className="rounded-full"
+                onClick={() => {
+                  clearHideTimer()
+                  setOpen(false)
+                  onElevate()
+                }}
+              >
+                <ShieldIcon data-icon="inline-start" />
+                Admin
+              </Button>
             )}
 
             {/* LAN QR + Theme + Fullscreen */}

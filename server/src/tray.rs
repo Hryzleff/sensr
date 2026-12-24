@@ -1,12 +1,20 @@
 use std::env;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
+use std::process::Command;
 use std::ptr;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::OnceLock;
+use std::thread;
+use std::time::Duration;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -15,9 +23,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_SZ,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
     NOTIFYICONDATAW,
@@ -32,16 +40,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const WM_TRAY: u32 = WM_APP + 1;
 const ID_OPEN: u32 = 1001;
-const ID_QR: u32 = 1002;
-const ID_COPY: u32 = 1003;
-const ID_AUTOSTART: u32 = 1004;
-const ID_QUIT: u32 = 1005;
+const ID_ELEVATE: u32 = 1002;
+const ID_QR: u32 = 1003;
+const ID_COPY: u32 = 1004;
+const ID_AUTOSTART: u32 = 1005;
+const ID_QUIT: u32 = 1006;
 
 const ICO_BYTES: &[u8] = include_bytes!("../assets/sensr.ico");
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("Sensr");
+const PAWNIO_SUBKEY: PCWSTR = w!("SYSTEM\\CurrentControlSet\\Services\\PawnIO");
 
 struct TrayContext {
     port: u16,
@@ -60,20 +71,73 @@ impl TrayContext {
 }
 
 static TRAY_CTX: OnceLock<TrayContext> = OnceLock::new();
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
-pub fn ensure_single_instance(port: u16) -> Option<HANDLE> {
+pub fn is_elevated() -> bool {
     unsafe {
-        let handle = CreateMutexW(None, false, w!("Local\\SensrAppSingletonMutex")).ok()?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            open_url(&format!("http://127.0.0.1:{port}"));
-            return None;
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
         }
-        Some(handle)
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elev.TokenIsElevated != 0
     }
+}
+
+pub fn is_pawnio_installed() -> bool {
+    unsafe {
+        let mut hkey = Default::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PAWNIO_SUBKEY,
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let _ = RegCloseKey(hkey);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub fn ensure_single_instance(port: u16, wait_for_handoff: bool) -> Option<HANDLE> {
+    let attempts = if wait_for_handoff { 40 } else { 1 };
+    for i in 0..attempts {
+        unsafe {
+            let Ok(handle) = CreateMutexW(None, false, w!("Local\\SensrAppSingletonMutex")) else {
+                return None;
+            };
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                return Some(handle);
+            }
+            let _ = CloseHandle(handle);
+        }
+        if i + 1 < attempts {
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    if !wait_for_handoff {
+        open_url(&format!("http://127.0.0.1:{port}"));
+    }
+    None
 }
 
 pub fn open_url(url: &str) {
@@ -90,6 +154,52 @@ pub fn open_url(url: &str) {
     }
 }
 
+/// Prompt UAC to launch an elevated Sensr instance; if accepted, cleanly terminate this instance.
+pub fn trigger_elevated_relaunch(open_browser: bool) -> bool {
+    let Ok(exe) = env::current_exe() else {
+        return false;
+    };
+    let exe_w = to_wide(&exe.to_string_lossy());
+    let params = if open_browser {
+        "--elevating"
+    } else {
+        "--elevating --silent"
+    };
+    let params_w = to_wide(params);
+
+    let rc = unsafe {
+        ShellExecuteW(
+            None,
+            w!("runas"),
+            PCWSTR(exe_w.as_ptr()),
+            PCWSTR(params_w.as_ptr()),
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+
+    // ShellExecuteW returns > 32 on success (user accepted UAC)
+    if (rc.0 as isize) > 32 {
+        cleanup_tray_icon();
+        std::process::exit(0);
+    }
+    false
+}
+
+fn cleanup_tray_icon() {
+    let raw = TRAY_HWND.load(Ordering::Relaxed);
+    if raw != 0 {
+        if let Some(ctx) = TRAY_CTX.get() {
+            let hwnd = HWND(raw as *mut _);
+            let nid = make_nid(hwnd, ctx.hicon(), "");
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                let _ = DestroyIcon(ctx.hicon());
+            }
+        }
+    }
+}
+
 fn copy_to_clipboard(text: &str) {
     let wide = to_wide(text);
     let byte_len = wide.len() * std::mem::size_of::<u16>();
@@ -103,7 +213,6 @@ fn copy_to_clipboard(text: &str) {
             if !dst.is_null() {
                 ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
                 let _ = GlobalUnlock(hmem);
-                // CF_UNICODETEXT = 13
                 let _ = SetClipboardData(13, Some(HANDLE(hmem.0)));
             }
         }
@@ -111,7 +220,7 @@ fn copy_to_clipboard(text: &str) {
     }
 }
 
-fn is_autostart_enabled() -> bool {
+fn has_reg_autostart() -> bool {
     unsafe {
         let mut hkey = Default::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, Some(0), KEY_READ, &mut hkey).is_err() {
@@ -123,7 +232,20 @@ fn is_autostart_enabled() -> bool {
     }
 }
 
-fn set_autostart(enable: bool) {
+fn has_task_autostart() -> bool {
+    Command::new("schtasks.exe")
+        .args(["/Query", "/TN", "Sensr"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn is_autostart_enabled() -> bool {
+    has_reg_autostart() || has_task_autostart()
+}
+
+fn delete_reg_autostart() {
     unsafe {
         let mut hkey = Default::default();
         if RegOpenKeyExW(
@@ -133,28 +255,77 @@ fn set_autostart(enable: bool) {
             KEY_SET_VALUE,
             &mut hkey,
         )
-        .is_err()
+        .is_ok()
         {
-            return;
-        }
-        if enable {
-            if let Ok(exe) = env::current_exe() {
-                let cmd = format!("\"{}\" --silent", exe.display());
-                let wide = to_wide(&cmd);
-                let bytes = std::slice::from_raw_parts(
-                    wide.as_ptr() as *const u8,
-                    wide.len() * std::mem::size_of::<u16>(),
-                );
-                let _ = RegSetValueExW(hkey, RUN_VALUE, Some(0), REG_SZ, Some(bytes));
-            }
-        } else {
             let _ = RegDeleteValueW(hkey, RUN_VALUE);
+            let _ = RegCloseKey(hkey);
         }
-        let _ = RegCloseKey(hkey);
     }
 }
 
-/// Extract the 32x32 PNG payload from our embedded ICO and create a crisp Win32 HICON.
+fn set_autostart(enable: bool) {
+    if !enable {
+        delete_reg_autostart();
+        let _ = Command::new("schtasks.exe")
+            .args(["/Delete", "/TN", "Sensr", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        return;
+    }
+
+    let Ok(exe) = env::current_exe() else {
+        return;
+    };
+    let cmd = format!("\"{}\" --silent", exe.display());
+
+    // When elevated, use Task Scheduler with /RL HIGHEST so boot starts elevated without UAC prompts
+    if is_elevated() {
+        let ok = Command::new("schtasks.exe")
+            .args([
+                "/Create",
+                "/TN",
+                "Sensr",
+                "/SC",
+                "ONLOGON",
+                "/RL",
+                "HIGHEST",
+                "/TR",
+                &cmd,
+                "/F",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok {
+            delete_reg_autostart();
+            return;
+        }
+    }
+
+    // Non-elevated fallback: HKCU\Run
+    unsafe {
+        let mut hkey = Default::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY,
+            Some(0),
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let wide = to_wide(&cmd);
+            let bytes = std::slice::from_raw_parts(
+                wide.as_ptr() as *const u8,
+                wide.len() * std::mem::size_of::<u16>(),
+            );
+            let _ = RegSetValueExW(hkey, RUN_VALUE, Some(0), REG_SZ, Some(bytes));
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
 fn create_tray_icon() -> HICON {
     if ICO_BYTES.len() >= 22 {
         let count = u16::from_le_bytes([ICO_BYTES[4], ICO_BYTES[5]]) as usize;
@@ -177,12 +348,10 @@ fn create_tray_icon() -> HICON {
                 ICO_BYTES[base + 14],
                 ICO_BYTES[base + 15],
             ]) as usize;
-            if offset + size <= ICO_BYTES.len() {
-                if w == 32 || best.is_none() {
-                    best = Some((offset, size));
-                    if w == 32 {
-                        break;
-                    }
+            if offset + size <= ICO_BYTES.len() && (w == 32 || best.is_none()) {
+                best = Some((offset, size));
+                if w == 32 {
+                    break;
                 }
             }
         }
@@ -221,13 +390,23 @@ fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
         };
 
         let lan = ctx.lan_url();
+        let elevated = is_elevated();
         let open_lbl = to_wide(&format!("Open Sensr (localhost:{})", ctx.port));
+        let elev_lbl = to_wide("Run as Administrator (CPU & Fans)");
         let qr_lbl = to_wide("Show LAN QR Code");
         let copy_lbl = to_wide(&format!("Copy LAN URL ({lan})"));
         let auto_lbl = to_wide("Start with Windows");
         let quit_lbl = to_wide("Quit Sensr");
 
         let _ = AppendMenuW(hmenu, MF_STRING, ID_OPEN as usize, PCWSTR(open_lbl.as_ptr()));
+        if !elevated {
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                ID_ELEVATE as usize,
+                PCWSTR(elev_lbl.as_ptr()),
+            );
+        }
         let _ = AppendMenuW(hmenu, MF_STRING, ID_QR as usize, PCWSTR(qr_lbl.as_ptr()));
         let _ = AppendMenuW(hmenu, MF_STRING, ID_COPY as usize, PCWSTR(copy_lbl.as_ptr()));
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -263,13 +442,14 @@ fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
 
         match cmd {
             ID_OPEN => open_url(&format!("http://127.0.0.1:{}", ctx.port)),
+            ID_ELEVATE => {
+                trigger_elevated_relaunch(false);
+            }
             ID_QR => open_url(&format!("http://127.0.0.1:{}/?qr=1", ctx.port)),
             ID_COPY => copy_to_clipboard(&lan),
             ID_AUTOSTART => set_autostart(!is_autostart_enabled()),
             ID_QUIT => {
-                let nid = make_nid(hwnd, ctx.hicon(), "");
-                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-                let _ = DestroyIcon(ctx.hicon());
+                cleanup_tray_icon();
                 PostQuitMessage(0);
             }
             _ => {}
@@ -340,6 +520,7 @@ pub fn run_tray_loop(port: u16, lan_url_fn: fn(u16) -> String, open_on_start: bo
             return;
         };
 
+        TRAY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         let hicon = create_tray_icon();
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
         let tip = format!("Sensr - {}", lan_url_fn(port));

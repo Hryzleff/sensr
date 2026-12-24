@@ -31,6 +31,7 @@ import {
 } from "@/lib/panelLayout"
 import type {
   ChartPoint,
+  HealthResponse,
   MetricStats,
   RangeKey,
   Snapshot,
@@ -49,6 +50,8 @@ interface PanelViewProps {
   onCycleTheme: () => void
   onSwitchToFull: () => void
   onOpenQr: () => void
+  onElevate: () => void
+  health: HealthResponse | null
   onMediaAction: (action: "toggle" | "next" | "prev") => void
   onAudioChange: (patch: { volume?: number; mute?: boolean; micMute?: boolean }) => void
 }
@@ -77,6 +80,8 @@ export function PanelView({
   onCycleTheme,
   onSwitchToFull,
   onOpenQr,
+  onElevate,
+  health,
   onMediaAction,
   onAudioChange,
 }: PanelViewProps) {
@@ -345,6 +350,8 @@ export function PanelView({
         onCycleTheme={onCycleTheme}
         onToggleMode={onSwitchToFull}
         onOpenQr={onOpenQr}
+        onElevate={onElevate}
+        health={health}
         editMode={editMode}
         onEnterEdit={() => setEditMode(true)}
         onExitEdit={() => setEditMode(false)}

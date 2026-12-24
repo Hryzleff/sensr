@@ -1,8 +1,8 @@
 [package]
 name = "sensr"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
-description = "Lightweight hardware monitor & desk companion for PC and tablets over local Wi-Fi"
+description = "Standalone Windows hardware monitor & desk companion for PC and tablets over local Wi-Fi"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -24,6 +24,7 @@ windows = { version = "0.61", features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_ProcessStatus",

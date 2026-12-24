@@ -158,7 +158,9 @@ export interface HealthResponse {
   rssMb: number
   heapMb: number
   sseClients: number
-  lhmOk: boolean
+  probeOk: boolean
+  elevated: boolean
+  pawnioInstalled: boolean
   lastError: string | null
   lanUrl?: string
   port?: number

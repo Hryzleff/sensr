@@ -11,6 +11,7 @@ import {
   HardDriveIcon,
   MemoryStickIcon,
   NetworkIcon,
+  ShieldIcon,
   ZapIcon,
 } from "lucide-react"
 import {
@@ -24,6 +25,7 @@ import {
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
 import {
   Card,
   CardAction,
@@ -331,7 +333,7 @@ export default function App() {
     es.addEventListener("status", (ev) => {
       try {
         const data = JSON.parse((ev as MessageEvent).data) as { ok: boolean; error?: string }
-        if (!data.ok) setStreamError(data.error || "LHM unreachable")
+        if (!data.ok) setStreamError(data.error || "Sensor probe unavailable")
       } catch {
         // ignore
       }
@@ -372,6 +374,14 @@ export default function App() {
 
   const handleSwitchToFull = React.useCallback(() => {
     setViewMode("full")
+  }, [])
+
+  const handleElevate = React.useCallback(async () => {
+    try {
+      await fetch("/api/elevate", { method: "POST" })
+    } catch {
+      // process restarts with UAC
+    }
   }, [])
 
   const handleMediaAction = React.useCallback(
@@ -483,6 +493,8 @@ export default function App() {
           onCycleTheme={cycleTheme}
           onSwitchToFull={handleSwitchToFull}
           onOpenQr={() => setQrOpen(true)}
+          onElevate={() => void handleElevate()}
+          health={health}
           onMediaAction={handleMediaAction}
           onAudioChange={handleAudioChange}
         />
@@ -502,6 +514,7 @@ export default function App() {
         onCycleTheme={cycleTheme}
         onToggleMode={() => setViewMode("panel")}
         onOpenQr={() => setQrOpen(true)}
+        onElevate={() => void handleElevate()}
         paused={paused}
         onTogglePause={() => setPaused((p) => !p)}
         showRefresh={range !== "live"}
@@ -524,16 +537,37 @@ export default function App() {
         {streamError && (
           <Alert variant="destructive">
             <AlertTriangleIcon />
-            <AlertTitle>LibreHardwareMonitor not reachable (:8085)</AlertTitle>
+            <AlertTitle>Sensor probe unavailable</AlertTitle>
+            <AlertDescription>{streamError}</AlertDescription>
+          </Alert>
+        )}
+
+        {health && !health.elevated && (
+          <Alert>
+            <ShieldIcon />
+            <AlertTitle>CPU &amp; fan sensors need Administrator</AlertTitle>
+            <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+              <span>GPU, RAM, drives, processes and media work as-is. Elevate once for full sensors.</span>
+              <Button size="xs" variant="secondary" onClick={() => void handleElevate()}>
+                Restart as Admin
+              </Button>
+            </AlertDescription>
+          </Alert>
+        )}
+
+        {health && health.elevated && !health.pawnioInstalled && (
+          <Alert>
+            <AlertTriangleIcon />
+            <AlertTitle>PawnIO driver not installed</AlertTitle>
             <AlertDescription>
-              Start LibreHardwareMonitor and enable Options → Remote Web Server → Run (port 8085).{" "}
+              Windows requires the signed PawnIO driver for CPU &amp; motherboard sensors.{" "}
               <a
-                href="https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases"
+                href="https://github.com/namazso/PawnIO.Setup/releases/latest"
                 target="_blank"
                 rel="noreferrer"
                 className="underline underline-offset-2"
               >
-                Download LHM
+                Download PawnIO
               </a>
             </AlertDescription>
           </Alert>
