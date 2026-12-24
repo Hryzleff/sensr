@@ -9,13 +9,13 @@ One `~1.6 MB` executable · `~4 MB` RAM · Runs on your PC, opens on any tablet 
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0ea5e9?style=flat-square)](https://github.com/Hryzleff/sensr/releases)
 [![License](https://img.shields.io/github/license/Hryzleff/sensr?style=flat-square)](LICENSE)
 
+<br />
+
+![Sensr Interactive Demo](docs/demo.webp)
+
+<sub>Panel mode · 120fps volume fader · Dynamic Pill · iOS-style drag-swap &amp; elastic resize · 12 widgets · Dark / OLED / Light · Full analytics · LAN QR setup</sub>
+
 </div>
-
-https://github.com/user-attachments/assets/f3cefdc9-9d19-4bb1-91c0-3004ceca0544
-
-<p align="center">
-  <sub>Panel mode · 120fps volume fader · Dynamic Pill · iOS-style drag-swap &amp; elastic resize · 12 widgets · Dark / OLED / Light · Full analytics · LAN QR setup</sub>
-</p>
 
 ---
 
