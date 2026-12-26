@@ -80,10 +80,18 @@
             }
         }
 
+        $stillRunning = Get-Process -Name "sensr" -ErrorAction SilentlyContinue
         if (-not (Test-Path -LiteralPath $installDir)) {
             New-Item -ItemType Directory -Path $installDir -Force | Out-Null
         }
-        Copy-Item -LiteralPath $tmpExe -Destination $exePath -Force
+        try {
+            Copy-Item -LiteralPath $tmpExe -Destination $exePath -Force -ErrorAction Stop
+        } catch {
+            if ($stillRunning) {
+                throw "Existing Sensr process is running as Administrator and locks $exePath. Right-click Sensr in the system tray -> Quit, then re-run this installer (or run PowerShell as Administrator)."
+            }
+            throw
+        }
 
         # Create Start Menu shortcut
         $startMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
@@ -125,33 +133,41 @@
             Write-Host "      Skipping Windows Firewall rule (not elevated). To open on tablets/phones, allow TCP 3845 or re-run as Admin." -ForegroundColor Yellow
         }
 
-        Write-Host "[5/5] Launching Sensr $tag..." -ForegroundColor Gray
-        Start-Process -FilePath $exePath -WorkingDirectory $installDir
-
-        $lanIp = $null
-        try {
-            $lanIp = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-                Where-Object {
-                    $_.IPAddress -notlike "127.*" -and
-                    $_.IPAddress -notlike "169.254.*" -and
-                    $_.PrefixOrigin -ne "WellKnown"
-                } |
-                Sort-Object -Property InterfaceMetric |
-                Select-Object -First 1 -ExpandProperty IPAddress
-        } catch {
-            $lanIp = $null
-        }
-
-        Write-Host ""
-        Write-Host "Sensr $tag installed and running!" -ForegroundColor Green
-        Write-Host "  Local UI:   http://127.0.0.1:3845" -ForegroundColor White
-        if ($lanIp) {
-            Write-Host "  Phone/iPad: http://${lanIp}:3845 (or scan QR code in Sensr)" -ForegroundColor White
+        if ($stillRunning) {
+            Write-Host "[5/5] Action required to switch to Sensr $tag" -ForegroundColor Yellow
+            Write-Host ""
+            Write-Host "Sensr $tag was installed to $exePath, but an older elevated Sensr instance is still running on port 3845." -ForegroundColor Yellow
+            Write-Host "  -> Right-click the Sensr icon in the system tray -> Quit, then launch Sensr from the Start Menu." -ForegroundColor White
+            Write-Host ""
         } else {
-            Write-Host "  Phone/iPad: http://<your-pc-ip>:3845 (or scan QR code in Sensr)" -ForegroundColor White
+            Write-Host "[5/5] Launching Sensr $tag..." -ForegroundColor Gray
+            Start-Process -FilePath $exePath -WorkingDirectory $installDir
+
+            $lanIp = $null
+            try {
+                $lanIp = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                    Where-Object {
+                        $_.IPAddress -notlike "127.*" -and
+                        $_.IPAddress -notlike "169.254.*" -and
+                        $_.PrefixOrigin -ne "WellKnown"
+                    } |
+                    Sort-Object -Property InterfaceMetric |
+                    Select-Object -First 1 -ExpandProperty IPAddress
+            } catch {
+                $lanIp = $null
+            }
+
+            Write-Host ""
+            Write-Host "Sensr $tag installed and running!" -ForegroundColor Green
+            Write-Host "  Local UI:   http://127.0.0.1:3845" -ForegroundColor White
+            if ($lanIp) {
+                Write-Host "  Phone/iPad: http://${lanIp}:3845 (or scan QR code in Sensr)" -ForegroundColor White
+            } else {
+                Write-Host "  Phone/iPad: http://<your-pc-ip>:3845 (or scan QR code in Sensr)" -ForegroundColor White
+            }
+            Write-Host "  Location:   $exePath" -ForegroundColor DarkGray
+            Write-Host ""
         }
-        Write-Host "  Location:   $exePath" -ForegroundColor DarkGray
-        Write-Host ""
     } finally {
         if (Test-Path -LiteralPath $tmpExe) {
             Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue

@@ -66,7 +66,23 @@ interface PanelViewProps {
 }
 
 const GRID_GAP_PX = 10
+const PAGE_GAP_PX = 20
+const SPRING_STIFFNESS = 290
+const SPRING_DAMPING = 31
 const GUIDE_CELLS = Array.from({ length: GRID_COLS * GRID_ROWS }, (_, i) => i)
+
+function applyRubberBand(x: number, minX: number, maxX: number, width: number): number {
+  const w = Math.max(width, 320)
+  if (x > maxX) {
+    const over = x - maxX
+    return maxX + (1 - 1 / (over / (w * 0.55) + 1)) * w * 0.28
+  }
+  if (x < minX) {
+    const over = minX - x
+    return minX - (1 - 1 / (over / (w * 0.55) + 1)) * w * 0.28
+  }
+  return x
+}
 
 interface MovePreview {
   col: number
@@ -276,13 +292,37 @@ export function PanelView({
   const [movePreview, setMovePreview] = React.useState<MovePreview | null>(null)
 
   const gridRef = React.useRef<HTMLDivElement>(null)
+  const viewportRef = React.useRef<HTMLDivElement>(null)
+  const trackRef = React.useRef<HTMLDivElement>(null)
+  const slideRefs = React.useRef<Array<HTMLDivElement | null>>([])
   const cardRefs = React.useRef<Partial<Record<WidgetId, HTMLDivElement | null>>>({})
   const longPressTimerRef = React.useRef<number | null>(null)
   const longPressOriginRef = React.useRef<{ x: number; y: number } | null>(null)
+
+  const activePageIdxRef = React.useRef(activePageIdx)
+  const pageCountRef = React.useRef(pages.length)
+
+  const viewportWidthRef = React.useRef(0)
+  const strideRef = React.useRef(0)
+  const currentPosRef = React.useRef(0)
+  const targetPosRef = React.useRef(0)
+  const velocityRef = React.useRef(0)
+  const springRafRef = React.useRef<number | null>(null)
+  const springLastTimeRef = React.useRef(0)
+  const mountedCarouselRef = React.useRef(false)
+  const wheelCooldownRef = React.useRef(0)
+  const suppressClickUntilRef = React.useRef(0)
+
   const swipeRef = React.useRef<{
     pointerId: number
     startX: number
     startY: number
+    lockStartX: number
+    lastX: number
+    lastTime: number
+    vx: number
+    locked: boolean
+    basePosPx: number
   } | null>(null)
   const prevFgAppRef = React.useRef<string | null | undefined>(undefined)
 
@@ -446,8 +486,136 @@ export function PanelView({
     }
   }
 
-  // --- Horizontal Page Swipe ---
-  const handleSwipePointerDown = (e: React.PointerEvent) => {
+  // --- 120fps GPU Spring Carousel Engine ---
+  const stopSpring = React.useCallback(() => {
+    if (springRafRef.current !== null) {
+      window.cancelAnimationFrame(springRafRef.current)
+      springRafRef.current = null
+    }
+  }, [])
+
+  const paintTrack = React.useCallback((xPx: number) => {
+    const track = trackRef.current
+    if (!track) return
+    if (Math.abs(xPx) < 0.05) {
+      track.style.transform = "translate3d(0px, 0, 0)"
+    } else {
+      track.style.transform = `translate3d(${xPx.toFixed(2)}px, 0, 0)`
+    }
+
+    const stride = strideRef.current
+    if (stride <= 0) return
+    const count = pageCountRef.current
+    const slides = slideRefs.current
+    for (let i = 0; i < count; i++) {
+      const slide = slides[i]
+      if (!slide) continue
+      const dist = Math.min(1, Math.abs(xPx + i * stride) / stride)
+      if (dist < 0.002) {
+        if (slide.style.transform !== "") slide.style.transform = ""
+        if (slide.style.opacity !== "") slide.style.opacity = ""
+      } else {
+        const scale = 1 - dist * 0.032
+        const opacity = 1 - dist * 0.22
+        slide.style.transform = `scale(${scale.toFixed(4)})`
+        slide.style.opacity = opacity.toFixed(3)
+      }
+    }
+  }, [])
+
+  const startSpringTo = React.useCallback(
+    (targetX: number) => {
+      targetPosRef.current = targetX
+      if (springRafRef.current !== null) return
+      springLastTimeRef.current = performance.now()
+
+      const tick = (now: number) => {
+        const dt = Math.min(0.033, Math.max(0.001, (now - springLastTimeRef.current) / 1000))
+        springLastTimeRef.current = now
+
+        const pos = currentPosRef.current
+        const vel = velocityRef.current
+        const target = targetPosRef.current
+
+        const displacement = pos - target
+        const force = -SPRING_STIFFNESS * displacement - SPRING_DAMPING * vel
+        const nextVel = vel + force * dt
+        const nextPos = pos + nextVel * dt
+
+        if (Math.abs(nextPos - target) < 0.35 && Math.abs(nextVel) < 4) {
+          currentPosRef.current = target
+          velocityRef.current = 0
+          paintTrack(target)
+          springRafRef.current = null
+          return
+        }
+
+        currentPosRef.current = nextPos
+        velocityRef.current = nextVel
+        paintTrack(nextPos)
+        springRafRef.current = window.requestAnimationFrame(tick)
+      }
+
+      springRafRef.current = window.requestAnimationFrame(tick)
+    },
+    [paintTrack]
+  )
+
+  // Track viewport width for exact pixel stride across window resize / tablet rotation
+  React.useLayoutEffect(() => {
+    const vp = viewportRef.current
+    if (!vp) return
+
+    const syncMetrics = (snap: boolean) => {
+      const w = vp.clientWidth
+      if (w <= 0) return
+      viewportWidthRef.current = w
+      const nextStride = w + PAGE_GAP_PX
+      const changed = strideRef.current !== nextStride
+      strideRef.current = nextStride
+      if (snap || (changed && !swipeRef.current?.locked)) {
+        stopSpring()
+        const exactX = -activePageIdxRef.current * nextStride
+        currentPosRef.current = exactX
+        targetPosRef.current = exactX
+        velocityRef.current = 0
+        paintTrack(exactX)
+      }
+    }
+
+    syncMetrics(true)
+    const ro = new ResizeObserver(() => syncMetrics(false))
+    ro.observe(vp)
+    return () => {
+      ro.disconnect()
+      stopSpring()
+    }
+  }, [paintTrack, stopSpring])
+
+  // Animate smoothly whenever active page changes (swipe, dots, DynamicPill, keys, auto-switch)
+  React.useLayoutEffect(() => {
+    activePageIdxRef.current = activePageIdx
+    pageCountRef.current = pages.length
+    const stride = strideRef.current
+    if (stride <= 0) {
+      mountedCarouselRef.current = true
+      return
+    }
+    const targetX = -activePageIdx * stride
+    if (!mountedCarouselRef.current) {
+      mountedCarouselRef.current = true
+      currentPosRef.current = targetX
+      targetPosRef.current = targetX
+      velocityRef.current = 0
+      paintTrack(targetX)
+      return
+    }
+    if (swipeRef.current?.locked) return
+    startSpringTo(targetX)
+  }, [activePageIdx, pages.length, isMobilePortrait, paintTrack, startSpringTo])
+
+  // --- Horizontal Page Swipe (1:1 finger tracking + velocity momentum + rubber-band) ---
+  const handleSwipePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (editMode || catalogOpen || pages.length <= 1) return
     if (e.pointerType === "mouse" && e.button !== 0) return
     const target = e.target as HTMLElement | null
@@ -458,23 +626,115 @@ export function PanelView({
     ) {
       return
     }
-    swipeRef.current = { pointerId: e.pointerId, startX: e.clientX, startY: e.clientY }
-  }
-
-  const handleSwipePointerUp = (e: React.PointerEvent) => {
-    const st = swipeRef.current
-    if (!st || st.pointerId !== e.pointerId) return
-    swipeRef.current = null
-    const dx = e.clientX - st.startX
-    const dy = e.clientY - st.startY
-    if (Math.abs(dx) > 56 && Math.abs(dx) > 1.5 * Math.abs(dy)) {
-      cancelLongPress()
-      stepPage(dx < 0 ? 1 : -1)
+    swipeRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      lockStartX: e.clientX,
+      lastX: e.clientX,
+      lastTime: performance.now(),
+      vx: 0,
+      locked: false,
+      basePosPx: currentPosRef.current,
     }
   }
 
-  const handleSwipePointerCancel = () => {
+  const handleSwipePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const st = swipeRef.current
+    if (!st || st.pointerId !== e.pointerId) return
+
+    const dx = e.clientX - st.startX
+    const dy = e.clientY - st.startY
+
+    if (!st.locked) {
+      if (Math.hypot(dx, dy) < 8) return
+      if (Math.abs(dy) > Math.abs(dx) * 1.15) {
+        // Vertical scroll gesture — release swipe tracking cleanly
+        swipeRef.current = null
+        return
+      }
+      st.locked = true
+      st.lockStartX = e.clientX
+      st.lastX = e.clientX
+      st.lastTime = performance.now()
+      st.basePosPx = currentPosRef.current
+      cancelLongPress()
+      stopSpring()
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId)
+      } catch {
+        // ignore synthetic events
+      }
+    }
+
+    const now = performance.now()
+    const dt = Math.max(1, now - st.lastTime)
+    const instantVx = ((e.clientX - st.lastX) / dt) * 1000
+    st.vx = Math.max(-4000, Math.min(4000, st.vx * 0.6 + instantVx * 0.4))
+    st.lastX = e.clientX
+    st.lastTime = now
+
+    const stride = strideRef.current || e.currentTarget.clientWidth + PAGE_GAP_PX
+    const width = viewportWidthRef.current || e.currentTarget.clientWidth || 1
+    const minX = -(pages.length - 1) * stride
+    const rawX = st.basePosPx + (e.clientX - st.lockStartX)
+    const nextX = applyRubberBand(rawX, minX, 0, width)
+
+    currentPosRef.current = nextX
+    paintTrack(nextX)
+  }
+
+  const finishSwipe = (e: React.PointerEvent<HTMLDivElement>, cancelled: boolean) => {
+    const st = swipeRef.current
+    if (!st || st.pointerId !== e.pointerId) return
     swipeRef.current = null
+
+    if (!st.locked) return
+    suppressClickUntilRef.current = performance.now() + 250
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId)
+      }
+    } catch {
+      // ignore
+    }
+
+    const stride = strideRef.current || e.currentTarget.clientWidth + PAGE_GAP_PX
+    const width = viewportWidthRef.current || e.currentTarget.clientWidth || 1
+    const curIdx = activePageIdxRef.current
+    const curBase = -curIdx * stride
+    const dragDist = currentPosRef.current - curBase
+    const vx = cancelled ? 0 : Math.max(-3200, Math.min(3200, st.vx))
+    const projected = dragDist + vx * 0.14
+    const threshold = width * 0.22
+
+    let nextIdx = curIdx
+    if (!cancelled) {
+      if ((projected < -threshold || (vx < -380 && dragDist < -16)) && curIdx < pages.length - 1) {
+        nextIdx = curIdx + 1
+      } else if ((projected > threshold || (vx > 380 && dragDist > 16)) && curIdx > 0) {
+        nextIdx = curIdx - 1
+      }
+    }
+
+    velocityRef.current = vx
+    if (nextIdx !== curIdx) {
+      panelLayoutStore.setActivePage(pages[nextIdx].id)
+    } else {
+      startSpringTo(-curIdx * stride)
+    }
+  }
+
+  const handleSwipePointerUp = (e: React.PointerEvent<HTMLDivElement>) => finishSwipe(e, false)
+  const handleSwipePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => finishSwipe(e, true)
+
+  const handleTrackpadWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (editMode || catalogOpen || pages.length <= 1) return
+    if (Math.abs(e.deltaX) < 28 || Math.abs(e.deltaX) < Math.abs(e.deltaY) * 1.6) return
+    const now = performance.now()
+    if (now < wheelCooldownRef.current) return
+    wheelCooldownRef.current = now + 420
+    stepPage(e.deltaX > 0 ? 1 : -1)
   }
 
   const getGridStep = () => {
@@ -641,18 +901,14 @@ export function PanelView({
 
   const alerts = snapshot?.alerts ?? []
   const activeIds = React.useMemo(() => new Set(layout.map((x) => x.id)), [layout])
-  const sortedMobileItems = React.useMemo(
-    () => [...layout].sort((a, b) => a.row - b.row || a.col - b.col),
-    [layout]
-  )
   const pillPages = React.useMemo(
     () => pages.map((p) => ({ id: p.id, name: p.name })),
     [pages]
   )
 
-  const renderEmptyState = () => (
+  const renderEmptyState = (pageName: string) => (
     <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-dashed p-6 text-center">
-      <p className="text-sm font-medium text-muted-foreground">Empty page — {activePage.name}</p>
+      <p className="text-sm font-medium text-muted-foreground">Empty page — {pageName}</p>
       <div className="flex flex-wrap items-center justify-center gap-1.5">
         {PANEL_TEMPLATES.map((tpl) => (
           <Button
@@ -680,15 +936,7 @@ export function PanelView({
   )
 
   return (
-    <div
-      onPointerDown={handleSwipePointerDown}
-      onPointerUp={handleSwipePointerUp}
-      onPointerCancel={handleSwipePointerCancel}
-      className={cn(
-        "relative flex h-dvh w-screen flex-col overflow-hidden bg-background text-foreground select-none",
-        !isMobilePortrait && "safe-area-panel touch-pan-y"
-      )}
-    >
+    <div className="relative flex h-dvh w-screen flex-col overflow-hidden bg-background text-foreground select-none">
       <DynamicPill
         mode="panel"
         connected={connected}
@@ -712,235 +960,290 @@ export function PanelView({
         canAddPage={pages.length < MAX_PAGES}
       />
 
-      {isMobilePortrait ? (
-        /* iOS / Mobile Portrait Scrollable Card Stack */
+      {/* 120fps Spring Swipe Carousel Viewport */}
+      <div
+        ref={viewportRef}
+        data-page-carousel
+        onPointerDown={handleSwipePointerDown}
+        onPointerMove={handleSwipePointerMove}
+        onPointerUp={handleSwipePointerUp}
+        onPointerCancel={handleSwipePointerCancel}
+        onWheel={handleTrackpadWheel}
+        onClickCapture={(e) => {
+          if (performance.now() < suppressClickUntilRef.current) {
+            e.preventDefault()
+            e.stopPropagation()
+          }
+        }}
+        className="relative flex min-h-0 flex-1 overflow-hidden touch-pan-y"
+      >
         <div
-          onContextMenu={(e) => e.preventDefault()}
-          className={cn(
-            "flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto overscroll-y-contain touch-pan-y safe-area-panel",
-            pages.length > 1 && "pb-9"
-          )}
+          ref={trackRef}
+          data-page-track
+          style={{ gap: `${PAGE_GAP_PX}px` }}
+          className="flex h-full w-full will-change-transform"
         >
-          {sortedMobileItems.length === 0 ? (
-            renderEmptyState()
-          ) : (
-            sortedMobileItems.map((item, idx) => (
-              <div
-                key={item.id}
-                data-widget-id={item.id}
-                style={{
-                  height: getMobileCardHeight(item.id),
-                  animationDelay: editMode ? `${(idx % 5) * 45}ms` : undefined,
-                }}
-                onPointerDown={handleCardLongPressDown}
-                onPointerMove={handleCardLongPressMove}
-                onPointerUp={cancelLongPress}
-                onPointerCancel={cancelLongPress}
-                className={cn(
-                  "relative shrink-0 min-w-0",
-                  editMode && "animate-ios-wiggle"
-                )}
-              >
+          {pages.map((page, pageIdx) => {
+            const isActive = page.id === activePage.id
+            const pageEditMode = isActive && editMode
+            const pageItems = page.items
+
+            if (isMobilePortrait) {
+              const sortedItems = [...pageItems].sort((a, b) => a.row - b.row || a.col - b.col)
+              return (
                 <div
+                  key={page.id}
+                  ref={(el) => {
+                    slideRefs.current[pageIdx] = el
+                  }}
+                  data-page-slide={page.id}
+                  aria-hidden={!isActive}
+                  onContextMenu={(e) => e.preventDefault()}
                   className={cn(
-                    "h-full w-full rounded-xl transition-shadow duration-200",
-                    editMode && "ring-1 ring-border/80"
+                    "flex h-full w-full shrink-0 flex-col gap-2.5 overflow-y-auto overscroll-y-contain touch-pan-y safe-area-panel will-change-[transform,opacity]",
+                    pages.length > 1 && "pb-9",
+                    !isActive && "pointer-events-none"
                   )}
                 >
-                  <PanelWidgetRenderer
-                    id={item.id}
-                    colSpan={4}
-                    rowSpan={2}
-                    snapshot={snapshot}
-                    range={range}
-                    onRangeChange={onRangeChange}
-                    activePoints={activePoints}
-                    frametimePoints={frametimePoints}
-                    cpuStats={cpuStats}
-                    onMediaAction={onMediaAction}
-                    onAudioChange={onAudioChange}
-                    onSystemAction={onSystemAction}
-                  />
+                  {sortedItems.length === 0
+                    ? renderEmptyState(page.name)
+                    : sortedItems.map((item, idx) => (
+                        <div
+                          key={item.id}
+                          data-widget-id={item.id}
+                          style={{
+                            height: getMobileCardHeight(item.id),
+                            animationDelay: pageEditMode ? `${(idx % 5) * 45}ms` : undefined,
+                          }}
+                          onPointerDown={isActive ? handleCardLongPressDown : undefined}
+                          onPointerMove={isActive ? handleCardLongPressMove : undefined}
+                          onPointerUp={isActive ? cancelLongPress : undefined}
+                          onPointerCancel={isActive ? cancelLongPress : undefined}
+                          className={cn(
+                            "relative shrink-0 min-w-0",
+                            pageEditMode && "animate-ios-wiggle"
+                          )}
+                        >
+                          <div
+                            className={cn(
+                              "h-full w-full rounded-xl transition-shadow duration-200",
+                              pageEditMode && "ring-1 ring-border/80"
+                            )}
+                          >
+                            <PanelWidgetRenderer
+                              id={item.id}
+                              colSpan={4}
+                              rowSpan={2}
+                              snapshot={snapshot}
+                              range={range}
+                              onRangeChange={onRangeChange}
+                              activePoints={activePoints}
+                              frametimePoints={frametimePoints}
+                              cpuStats={cpuStats}
+                              onMediaAction={onMediaAction}
+                              onAudioChange={onAudioChange}
+                              onSystemAction={onSystemAction}
+                            />
+                          </div>
+                          {pageEditMode && (
+                            <button
+                              type="button"
+                              aria-label={`Remove ${WIDGET_CATALOG[item.id].title}`}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                removeWidget(item.id)
+                              }}
+                              className="absolute -top-2 -left-1.5 z-30 flex size-6 items-center justify-center rounded-full border border-background bg-destructive text-destructive-foreground shadow-md transition-transform duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] after:absolute after:-inset-2 active:scale-90"
+                            >
+                              <XIcon className="size-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      ))}
                 </div>
-                {editMode && (
-                  <button
-                    type="button"
-                    aria-label={`Remove ${WIDGET_CATALOG[item.id].title}`}
-                    onPointerDown={(e) => e.stopPropagation()}
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      removeWidget(item.id)
-                    }}
-                    className="absolute -top-2 -left-1.5 z-30 flex size-6 items-center justify-center rounded-full border border-background bg-destructive text-destructive-foreground shadow-md transition-transform duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] after:absolute after:-inset-2 active:scale-90"
-                  >
-                    <XIcon className="size-3.5" />
-                  </button>
-                )}
-              </div>
-            ))
-          )}
-        </div>
-      ) : (
-        /* Main 1-Screen Editable 12×6 Grid */
-        <div
-          ref={gridRef}
-          onContextMenu={(e) => e.preventDefault()}
-          onClick={(e) => {
-            if (editMode && e.target === gridRef.current) setEditMode(false)
-          }}
-          className="relative grid min-h-0 flex-1 grid-cols-12 grid-rows-6 gap-2.5"
-        >
-          {/* Subtle 12×6 snap grid guides in Edit Mode */}
-          {editMode && (
-            <div className="pointer-events-none absolute inset-0 grid grid-cols-12 grid-rows-6 gap-2.5">
-              {GUIDE_CELLS.map((idx) => (
-                <div
-                  key={idx}
-                  className="rounded-xl border border-dashed border-border/35 bg-muted/10"
-                />
-              ))}
-            </div>
-          )}
-
-          {/* Drop / Swap target highlight during Move */}
-          {editMode && movePreview && (
-            <div
-              style={{
-                gridColumn: `${movePreview.col} / span ${movePreview.colSpan}`,
-                gridRow: `${movePreview.row} / span ${movePreview.rowSpan}`,
-              }}
-              className={cn(
-                "pointer-events-none z-10 rounded-xl border-2 border-dashed transition-colors duration-150",
-                movePreview.valid
-                  ? "border-chart-3 bg-chart-3/12"
-                  : "border-destructive/80 bg-destructive/12"
-              )}
-            />
-          )}
-
-          {/* Widgets */}
-          {layout.map((item, idx) => {
-            const isDragging = activeDragId === item.id
-            const isResizing = activeResizeId === item.id
-            const isBusy = isDragging || isResizing
+              )
+            }
 
             return (
               <div
-                key={item.id}
+                key={page.id}
                 ref={(el) => {
-                  cardRefs.current[item.id] = el
+                  slideRefs.current[pageIdx] = el
                 }}
-                data-widget-id={item.id}
-                style={{
-                  gridColumn: `${item.col} / span ${item.colSpan}`,
-                  gridRow: `${item.row} / span ${item.rowSpan}`,
-                  animationDelay: editMode && !isBusy ? `${(idx % 5) * 45}ms` : undefined,
-                }}
-                onPointerDown={handleCardLongPressDown}
-                onPointerMove={handleCardLongPressMove}
-                onPointerUp={cancelLongPress}
-                onPointerCancel={cancelLongPress}
+                data-page-slide={page.id}
+                aria-hidden={!isActive}
                 className={cn(
-                  "relative min-h-0 min-w-0",
-                  editMode && !isBusy && "animate-ios-wiggle",
-                  isDragging && "z-50 shadow-2xl",
-                  isResizing && "z-40"
+                  "flex h-full w-full shrink-0 flex-col safe-area-panel will-change-[transform,opacity]",
+                  !isActive && "pointer-events-none"
                 )}
               >
                 <div
-                  className={cn(
-                    "h-full w-full rounded-xl transition-shadow duration-200",
-                    editMode &&
-                      (isBusy ? "ring-2 ring-chart-3" : "ring-1 ring-border/80")
-                  )}
+                  ref={isActive ? gridRef : undefined}
+                  onContextMenu={(e) => e.preventDefault()}
+                  onClick={(e) => {
+                    if (pageEditMode && e.target === gridRef.current) setEditMode(false)
+                  }}
+                  className="relative grid min-h-0 flex-1 grid-cols-12 grid-rows-6 gap-2.5"
                 >
-                  <PanelWidgetRenderer
-                    id={item.id}
-                    colSpan={item.colSpan}
-                    rowSpan={item.rowSpan}
-                    snapshot={snapshot}
-                    range={range}
-                    onRangeChange={onRangeChange}
-                    activePoints={activePoints}
-                    frametimePoints={frametimePoints}
-                    cpuStats={cpuStats}
-                    onMediaAction={onMediaAction}
-                    onAudioChange={onAudioChange}
-                    onSystemAction={onSystemAction}
-                  />
-                </div>
-
-                {/* Edit mode drag shield + iOS controls */}
-                {editMode && (
-                  <>
-                    {/* Drag surface covering card internals */}
-                    <div
-                      onPointerDown={(e) => startMove(e, item)}
-                      onPointerMove={handleMovePointerMove}
-                      onPointerUp={finishMove}
-                      onPointerCancel={finishMove}
-                      className="absolute inset-0 z-20 cursor-grab rounded-xl touch-none active:cursor-grabbing"
-                    />
-
-                    {/* Top-left iOS Remove button */}
-                    <button
-                      type="button"
-                      aria-label={`Remove ${WIDGET_CATALOG[item.id].title}`}
-                      onPointerDown={(e) => e.stopPropagation()}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        removeWidget(item.id)
-                      }}
-                      className="absolute -top-2 -left-1.5 z-30 flex size-6 items-center justify-center rounded-full border border-background bg-destructive text-destructive-foreground shadow-md transition-transform duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] after:absolute after:-inset-2 active:scale-90"
-                    >
-                      <XIcon className="size-3.5" />
-                    </button>
-
-                    {/* Top-right size badge */}
-                    <span
-                      className={cn(
-                        "pointer-events-none absolute -top-2 right-2 z-30 rounded-full border bg-background px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums shadow-sm",
-                        isResizing
-                          ? "border-chart-3 text-chart-3"
-                          : "border-border text-muted-foreground"
-                      )}
-                    >
-                      {item.colSpan}×{item.rowSpan}
-                    </span>
-
-                    {/* Bottom-right iOS curved resize grip */}
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      aria-label={`Resize ${WIDGET_CATALOG[item.id].title}`}
-                      data-resize-handle={item.id}
-                      onPointerDown={(e) => startResize(e, item)}
-                      onPointerMove={handleResizePointerMove}
-                      onPointerUp={finishResize}
-                      onPointerCancel={finishResize}
-                      className="absolute right-0 bottom-0 z-30 flex size-10 cursor-nwse-resize items-end justify-end p-1.5 touch-none"
-                    >
-                      <span className="size-4 rounded-br-lg border-r-[2.5px] border-b-[2.5px] border-chart-3 transition-transform duration-150 active:scale-110" />
+                  {/* Subtle 12×6 snap grid guides in Edit Mode */}
+                  {pageEditMode && (
+                    <div className="pointer-events-none absolute inset-0 grid grid-cols-12 grid-rows-6 gap-2.5">
+                      {GUIDE_CELLS.map((idx) => (
+                        <div
+                          key={idx}
+                          className="rounded-xl border border-dashed border-border/35 bg-muted/10"
+                        />
+                      ))}
                     </div>
-                  </>
-                )}
+                  )}
+
+                  {/* Drop / Swap target highlight during Move */}
+                  {pageEditMode && movePreview && (
+                    <div
+                      style={{
+                        gridColumn: `${movePreview.col} / span ${movePreview.colSpan}`,
+                        gridRow: `${movePreview.row} / span ${movePreview.rowSpan}`,
+                      }}
+                      className={cn(
+                        "pointer-events-none z-10 rounded-xl border-2 border-dashed transition-colors duration-150",
+                        movePreview.valid
+                          ? "border-chart-3 bg-chart-3/12"
+                          : "border-destructive/80 bg-destructive/12"
+                      )}
+                    />
+                  )}
+
+                  {/* Widgets */}
+                  {pageItems.map((item, idx) => {
+                    const isDragging = pageEditMode && activeDragId === item.id
+                    const isResizing = pageEditMode && activeResizeId === item.id
+                    const isBusy = isDragging || isResizing
+
+                    return (
+                      <div
+                        key={item.id}
+                        ref={
+                          isActive
+                            ? (el) => {
+                                cardRefs.current[item.id] = el
+                              }
+                            : undefined
+                        }
+                        data-widget-id={item.id}
+                        style={{
+                          gridColumn: `${item.col} / span ${item.colSpan}`,
+                          gridRow: `${item.row} / span ${item.rowSpan}`,
+                          animationDelay:
+                            pageEditMode && !isBusy ? `${(idx % 5) * 45}ms` : undefined,
+                        }}
+                        onPointerDown={isActive ? handleCardLongPressDown : undefined}
+                        onPointerMove={isActive ? handleCardLongPressMove : undefined}
+                        onPointerUp={isActive ? cancelLongPress : undefined}
+                        onPointerCancel={isActive ? cancelLongPress : undefined}
+                        className={cn(
+                          "relative min-h-0 min-w-0",
+                          pageEditMode && !isBusy && "animate-ios-wiggle",
+                          isDragging && "z-50 shadow-2xl",
+                          isResizing && "z-40"
+                        )}
+                      >
+                        <div
+                          className={cn(
+                            "h-full w-full rounded-xl transition-shadow duration-200",
+                            pageEditMode &&
+                              (isBusy ? "ring-2 ring-chart-3" : "ring-1 ring-border/80")
+                          )}
+                        >
+                          <PanelWidgetRenderer
+                            id={item.id}
+                            colSpan={item.colSpan}
+                            rowSpan={item.rowSpan}
+                            snapshot={snapshot}
+                            range={range}
+                            onRangeChange={onRangeChange}
+                            activePoints={activePoints}
+                            frametimePoints={frametimePoints}
+                            cpuStats={cpuStats}
+                            onMediaAction={onMediaAction}
+                            onAudioChange={onAudioChange}
+                            onSystemAction={onSystemAction}
+                          />
+                        </div>
+
+                        {/* Edit mode drag shield + iOS controls */}
+                        {pageEditMode && (
+                          <>
+                            <div
+                              onPointerDown={(e) => startMove(e, item)}
+                              onPointerMove={handleMovePointerMove}
+                              onPointerUp={finishMove}
+                              onPointerCancel={finishMove}
+                              className="absolute inset-0 z-20 cursor-grab rounded-xl touch-none active:cursor-grabbing"
+                            />
+
+                            <button
+                              type="button"
+                              aria-label={`Remove ${WIDGET_CATALOG[item.id].title}`}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                removeWidget(item.id)
+                              }}
+                              className="absolute -top-2 -left-1.5 z-30 flex size-6 items-center justify-center rounded-full border border-background bg-destructive text-destructive-foreground shadow-md transition-transform duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] after:absolute after:-inset-2 active:scale-90"
+                            >
+                              <XIcon className="size-3.5" />
+                            </button>
+
+                            <span
+                              className={cn(
+                                "pointer-events-none absolute -top-2 right-2 z-30 rounded-full border bg-background px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums shadow-sm",
+                                isResizing
+                                  ? "border-chart-3 text-chart-3"
+                                  : "border-border text-muted-foreground"
+                              )}
+                            >
+                              {item.colSpan}×{item.rowSpan}
+                            </span>
+
+                            <div
+                              role="button"
+                              tabIndex={0}
+                              aria-label={`Resize ${WIDGET_CATALOG[item.id].title}`}
+                              data-resize-handle={item.id}
+                              onPointerDown={(e) => startResize(e, item)}
+                              onPointerMove={handleResizePointerMove}
+                              onPointerUp={finishResize}
+                              onPointerCancel={finishResize}
+                              className="absolute right-0 bottom-0 z-30 flex size-10 cursor-nwse-resize items-end justify-end p-1.5 touch-none"
+                            >
+                              <span className="size-4 rounded-br-lg border-r-[2.5px] border-b-[2.5px] border-chart-3 transition-transform duration-150 active:scale-110" />
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )
+                  })}
+
+                  {/* Empty state if user removes all widgets */}
+                  {pageItems.length === 0 && (
+                    <div className="col-span-12 row-span-6 flex">
+                      {renderEmptyState(page.name)}
+                    </div>
+                  )}
+                </div>
               </div>
             )
           })}
-
-          {/* Empty state if user removes all widgets */}
-          {layout.length === 0 && (
-            <div className="col-span-12 row-span-6 flex">{renderEmptyState()}</div>
-          )}
         </div>
-      )}
+      </div>
 
       {/* Subtle Floating Page Dots */}
       {pages.length > 1 && (
         <div
           role="tablist"
           aria-label="Panel pages"
-          className="fixed left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-border/50 bg-card/75 px-2 py-1 shadow-sm backdrop-blur-md safe-area-bottom-dot"
+          className="fixed left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-border/50 bg-card/75 px-2.5 py-1.5 shadow-sm backdrop-blur-md safe-area-bottom-dot"
         >
           {pages.map((p) => {
             const active = p.id === activePage.id
@@ -954,9 +1257,9 @@ export function PanelView({
                 title={p.name}
                 onClick={() => handleSelectPage(p.id)}
                 className={cn(
-                  "h-1.5 rounded-full transition-all duration-200",
+                  "h-1.5 rounded-full transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",
                   active
-                    ? "w-4 bg-foreground"
+                    ? "w-5 bg-foreground"
                     : "w-1.5 bg-muted-foreground/45 hover:bg-muted-foreground/80"
                 )}
               />
