@@ -71,8 +71,10 @@ import type {
   MediaAction,
   MediaState,
   MetricStats,
+  ObsState,
   RangeKey,
   Snapshot,
+  SystemAction,
   ThemeMode,
   ViewMode,
 } from "./types"
@@ -213,11 +215,14 @@ export default function App() {
   const [chartMode, setChartMode] = React.useState<"temp" | "power">("temp")
   const [snapshot, setSnapshot] = React.useState<Snapshot | null>(null)
   const [livePoints, setLivePoints] = React.useState<ChartPoint[]>([])
+  const [frametimePoints, setFrametimePoints] = React.useState<number[]>([])
   const [history, setHistory] = React.useState<HistoryResponse | null>(null)
   const [historyLoading, setHistoryLoading] = React.useState(false)
   const [connected, setConnected] = React.useState(false)
   const [streamError, setStreamError] = React.useState<string | null>(null)
   const [health, setHealth] = React.useState<HealthResponse | null>(null)
+
+  const lastRtssAppRef = React.useRef<string>("")
 
   // Serialized + per-target coalesced audio control queue & optimistic lock window
   const audioInFlightRef = React.useRef(false)
@@ -263,6 +268,13 @@ export default function App() {
         deckStore.setAudio(data.snapshot.audio)
         deckStore.setMedia(data.snapshot.media)
         setLivePoints(data.buffer)
+        if (data.snapshot.rtss?.active && data.snapshot.rtss.frametimeMs > 0) {
+          lastRtssAppRef.current = data.snapshot.rtss.app
+          setFrametimePoints([data.snapshot.rtss.frametimeMs])
+        } else {
+          lastRtssAppRef.current = ""
+          setFrametimePoints([])
+        }
         setConnected(true)
         setStreamError(null)
       } catch {
@@ -289,6 +301,19 @@ export default function App() {
           const next = [...prev, data.point]
           return next.length > 300 ? next.slice(next.length - 300) : next
         })
+        const rtss = data.snapshot.rtss
+        if (rtss?.active && rtss.frametimeMs > 0) {
+          const changedApp = lastRtssAppRef.current !== rtss.app
+          lastRtssAppRef.current = rtss.app
+          setFrametimePoints((prev) => {
+            const base = changedApp ? [] : prev
+            const next = [...base, rtss.frametimeMs]
+            return next.length > 40 ? next.slice(next.length - 40) : next
+          })
+        } else if (lastRtssAppRef.current !== "") {
+          lastRtssAppRef.current = ""
+          setFrametimePoints([])
+        }
         setConnected(true)
         setStreamError(null)
       } catch {
@@ -316,6 +341,15 @@ export default function App() {
       try {
         const nextMedia = JSON.parse((ev as MessageEvent).data) as MediaState
         deckStore.setMedia(nextMedia)
+      } catch {
+        // ignore
+      }
+    })
+
+    es.addEventListener("obs", (ev) => {
+      try {
+        const nextObs = JSON.parse((ev as MessageEvent).data) as ObsState
+        setSnapshot((prev) => (prev ? { ...prev, obs: nextObs } : prev))
       } catch {
         // ignore
       }
@@ -383,6 +417,28 @@ export default function App() {
       // process restarts with UAC
     }
   }, [])
+
+  const handleSystemAction = React.useCallback(
+    async (action: SystemAction, scene?: string) => {
+      try {
+        const res = await fetch("/api/action", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(scene ? { action, scene } : { action }),
+        })
+        if (res.ok) {
+          const body = (await res.json()) as { ok?: boolean; obs?: ObsState }
+          if (body.obs) {
+            const nextObs = body.obs
+            setSnapshot((prev) => (prev ? { ...prev, obs: nextObs } : prev))
+          }
+        }
+      } catch {
+        // ignore
+      }
+    },
+    []
+  )
 
   const handleMediaAction = React.useCallback(
     async (action: MediaAction, sourceId?: string) => {
@@ -560,6 +616,7 @@ export default function App() {
           range={range}
           onRangeChange={setRange}
           activePoints={activePoints}
+          frametimePoints={frametimePoints}
           cpuStats={activeCpuStats}
           theme={theme}
           onCycleTheme={cycleTheme}
@@ -569,6 +626,7 @@ export default function App() {
           health={health}
           onMediaAction={handleMediaAction}
           onAudioChange={handleAudioChange}
+          onSystemAction={handleSystemAction}
         />
         <QrDialog open={qrOpen} onOpenChange={setQrOpen} url={lanUrl} />
       </>

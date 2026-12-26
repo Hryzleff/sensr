@@ -3,14 +3,25 @@ import { cn } from "cn"
 import {
   ArrowDownIcon,
   ArrowUpIcon,
+  BotIcon,
+  CheckIcon,
   ClockIcon,
+  CommandIcon,
   CpuIcon,
   FanIcon,
   FlameIcon,
+  GaugeIcon,
   HardDriveIcon,
+  LockIcon,
   MemoryStickIcon,
+  MonitorOffIcon,
+  MoonIcon,
   NetworkIcon,
+  RadioIcon,
+  RotateCcwIcon,
+  SaveIcon,
   SlidersHorizontalIcon,
+  VideoIcon,
   Volume2Icon,
   VolumeXIcon,
   ZapIcon,
@@ -39,6 +50,7 @@ import { deckStore } from "@/lib/deckStore"
 import type { WidgetId } from "@/lib/panelLayout"
 import { useBoxSize } from "@/lib/useBoxSize"
 import type {
+  AiSession,
   AudioPatch,
   AudioSession,
   ChartPoint,
@@ -48,6 +60,7 @@ import type {
   RangeKey,
   Snapshot,
   SpikeEvent,
+  SystemAction,
 } from "@/types"
 
 const PANEL_TEMP_CONFIG = {
@@ -2298,8 +2311,678 @@ const MixerWidget = React.memo(function MixerWidget({
   )
 })
 
+/* ============================================================================
+ * 13. FPS Widget (RTSS) — live FPS, 1% low, frametime & rolling sparkline
+ * ==========================================================================*/
+const FpsWidget = React.memo(function FpsWidget({
+  snapshot,
+  frametimePoints,
+  colSpan,
+  rowSpan,
+}: {
+  snapshot: Snapshot | null
+  frametimePoints: number[]
+  colSpan: number
+  rowSpan: number
+}) {
+  const [boxRef, { w, h }] = useBoxSize<HTMLDivElement>()
+  const effW = w || colSpan * 95
+  const effH = h || rowSpan * 95
+
+  const rtss = snapshot?.rtss
+  const active = Boolean(rtss?.active)
+  const fpsVal = active && rtss ? Math.round(rtss.fps) : null
+  const lowVal = active && rtss?.min1PctFps != null ? Math.round(rtss.min1PctFps) : null
+  const ftText = active && rtss ? `${rtss.frametimeMs.toFixed(1)} ms` : "—"
+
+  const toneClass = cn(
+    "transition-colors duration-300",
+    fpsVal != null && fpsVal < 30 && "text-thermal-hot",
+    fpsVal != null && fpsVal >= 30 && fpsVal < 55 && "text-thermal-warm"
+  )
+
+  if (effW < 135 && effH < 135) {
+    return (
+      <Card
+        ref={boxRef}
+        size="sm"
+        className="flex h-full min-h-0 flex-col items-center justify-center gap-0.5 overflow-hidden p-2 text-center tabular-nums"
+      >
+        <GaugeIcon className="size-3.5 text-muted-foreground" />
+        <span className={cn("font-mono text-xl font-bold leading-none", toneClass)}>
+          {fpsVal != null ? fpsVal : "—"}
+        </span>
+        <span className="text-[10px] leading-none text-muted-foreground">
+          {active ? "FPS" : "RTSS"}
+        </span>
+      </Card>
+    )
+  }
+
+  if (effH < 130) {
+    return (
+      <Card
+        ref={boxRef}
+        size="sm"
+        className="flex h-full min-h-0 items-center justify-between gap-2 overflow-hidden px-3 py-2 tabular-nums"
+      >
+        <div className="flex min-w-0 items-center gap-1.5">
+          <GaugeIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          <span className="truncate text-xs font-medium text-muted-foreground">
+            {active ? rtss?.app || "FPS" : "Idle · RTSS"}
+          </span>
+          {active && rtss?.api && effW >= 245 && (
+            <Badge variant="outline" className="shrink-0 font-mono text-[10px]">
+              {rtss.api}
+            </Badge>
+          )}
+        </div>
+        {active && (
+          <div className="flex shrink-0 items-baseline gap-2.5">
+            <span className={cn("font-mono text-2xl font-bold leading-none", toneClass)}>
+              {fpsVal}
+              <span className="ml-0.5 text-[10px] font-medium text-muted-foreground">FPS</span>
+            </span>
+            {effW >= 260 && (
+              <span className="font-mono text-[11px] text-muted-foreground">
+                1% {lowVal != null ? lowVal : "—"} · {ftText}
+              </span>
+            )}
+          </div>
+        )}
+      </Card>
+    )
+  }
+
+  const showSparkline = active && effH >= 195 && effW >= 185 && frametimePoints.length >= 2
+  const show3Cols = effW >= 290
+
+  return (
+    <Card
+      ref={boxRef}
+      size="sm"
+      className="[container-type:size] flex h-full min-h-0 flex-col gap-2 overflow-hidden"
+    >
+      <CardHeader className="shrink-0">
+        <CardTitle className="flex items-center gap-1.5 truncate text-xs font-medium text-muted-foreground">
+          <GaugeIcon className="size-3.5 shrink-0" />
+          <span className="truncate">{active && rtss?.app ? rtss.app : "FPS"}</span>
+        </CardTitle>
+        <CardAction>
+          <Badge variant="outline" className="font-mono text-[10px] tabular-nums">
+            {active && rtss?.api ? rtss.api : "RTSS"}
+          </Badge>
+        </CardAction>
+      </CardHeader>
+
+      <CardContent className="flex min-h-0 flex-1 flex-col justify-between gap-2 tabular-nums">
+        {!active ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-1 text-center text-muted-foreground">
+            <span className="font-mono text-sm font-semibold text-foreground/75">Idle · RTSS</span>
+            {effH >= 160 && (
+              <span className="text-[11px] text-muted-foreground">No active 3D app</span>
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="flex items-baseline justify-between gap-2">
+              <div className="flex items-baseline gap-1.5">
+                <span
+                  className={cn(
+                    "font-mono font-bold tracking-tight leading-none",
+                    effW < 150
+                      ? "text-[clamp(1.4rem,20cqmin,2.25rem)]"
+                      : "text-[clamp(1.85rem,min(20cqw,22cqh),3.5rem)]",
+                    toneClass
+                  )}
+                >
+                  {fpsVal}
+                </span>
+                <span className="font-mono text-xs font-medium text-muted-foreground">FPS</span>
+              </div>
+              {effW >= 180 && (
+                <span className="shrink-0 font-mono text-xs text-muted-foreground">{ftText}</span>
+              )}
+            </div>
+
+            {showSparkline && (
+              <div className="relative min-h-12 flex-1 rounded-lg border bg-muted/20 p-1.5">
+                <div className="pointer-events-none absolute top-1 left-2 right-2 z-10 flex justify-between font-mono text-[10px] text-muted-foreground">
+                  <span>Frametime</span>
+                  <span className="text-foreground">{ftText}</span>
+                </div>
+                <MiniSparkline series={frametimePoints} color="var(--chart-5)" minVal={0} />
+              </div>
+            )}
+
+            <div className={cn("grid shrink-0 gap-1.5", show3Cols ? "grid-cols-3" : "grid-cols-2")}>
+              <MiniStatBox label="1% Low" value={lowVal != null ? `${lowVal}` : "—"} />
+              <MiniStatBox label="Frametime" value={ftText} />
+              {show3Cols && <MiniStatBox label="API" value={rtss?.api || "—"} />}
+            </div>
+          </>
+        )}
+      </CardContent>
+    </Card>
+  )
+})
+
+/* ============================================================================
+ * 14. Controls Widget — 1.2s Hold-to-Confirm System Actions + OBS Studio v5
+ * ==========================================================================*/
+const HOLD_CONFIRM_MS = 1200
+const RING_RADIUS = 15
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
+
+const HoldActionButton = React.memo(function HoldActionButton({
+  label,
+  action,
+  icon,
+  compact,
+  accentClass = "stroke-chart-3",
+  onConfirm,
+}: {
+  label: string
+  action: SystemAction
+  icon: React.ReactNode
+  compact: boolean
+  accentClass?: string
+  onConfirm: (action: SystemAction) => void
+}) {
+  const ringRef = React.useRef<SVGCircleElement>(null)
+  const rafRef = React.useRef<number | null>(null)
+  const startRef = React.useRef<number | null>(null)
+  const doneTimerRef = React.useRef<number | null>(null)
+  const [holding, setHolding] = React.useState(false)
+  const [confirmed, setConfirmed] = React.useState(false)
+
+  const resetRing = React.useCallback(() => {
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
+    startRef.current = null
+    if (ringRef.current) {
+      ringRef.current.style.strokeDashoffset = String(RING_CIRCUMFERENCE)
+      ringRef.current.style.opacity = "0"
+    }
+    setHolding(false)
+  }, [])
+
+  React.useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current)
+      if (doneTimerRef.current !== null) window.clearTimeout(doneTimerRef.current)
+    }
+  }, [])
+
+  const startHold = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return
+    e.currentTarget.setPointerCapture(e.pointerId)
+    if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current)
+    startRef.current = performance.now()
+    setHolding(true)
+    if (ringRef.current) {
+      ringRef.current.style.opacity = "1"
+      ringRef.current.style.strokeDashoffset = String(RING_CIRCUMFERENCE)
+    }
+
+    const tick = (now: number) => {
+      const started = startRef.current
+      if (started === null) return
+      const progress = Math.min(1, (now - started) / HOLD_CONFIRM_MS)
+      if (ringRef.current) {
+        ringRef.current.style.strokeDashoffset = String(RING_CIRCUMFERENCE * (1 - progress))
+      }
+      if (progress >= 1) {
+        resetRing()
+        setConfirmed(true)
+        onConfirm(action)
+        if (doneTimerRef.current !== null) window.clearTimeout(doneTimerRef.current)
+        doneTimerRef.current = window.setTimeout(() => {
+          doneTimerRef.current = null
+          setConfirmed(false)
+        }, 1400)
+        return
+      }
+      rafRef.current = window.requestAnimationFrame(tick)
+    }
+
+    rafRef.current = window.requestAnimationFrame(tick)
+  }
+
+  return (
+    <button
+      type="button"
+      title={`Hold 1.2s to ${label.toLowerCase()}`}
+      aria-label={`Hold to ${label}`}
+      onPointerDown={startHold}
+      onPointerUp={resetRing}
+      onPointerCancel={resetRing}
+      onLostPointerCapture={resetRing}
+      className={cn(
+        "relative flex items-center justify-center gap-1.5 rounded-xl border bg-muted/35 text-xs font-medium text-foreground touch-none select-none transition-[transform,background-color,border-color] duration-150 hover:bg-muted/60",
+        compact ? "h-9 px-2" : "flex-col gap-1 py-2 px-1.5",
+        holding && "scale-[0.96] border-chart-3/50 bg-muted/70",
+        confirmed && "border-thermal-cool/60 bg-thermal-cool/10"
+      )}
+    >
+      <div className="relative flex size-8 shrink-0 items-center justify-center">
+        <svg viewBox="0 0 36 36" className="pointer-events-none absolute inset-0 size-8 -rotate-90">
+          <circle
+            cx="18"
+            cy="18"
+            r={RING_RADIUS}
+            fill="none"
+            strokeWidth="2.5"
+            className="stroke-border/60"
+          />
+          <circle
+            ref={ringRef}
+            cx="18"
+            cy="18"
+            r={RING_RADIUS}
+            fill="none"
+            strokeWidth="2.5"
+            strokeLinecap="round"
+            strokeDasharray={RING_CIRCUMFERENCE}
+            strokeDashoffset={RING_CIRCUMFERENCE}
+            style={{ opacity: 0 }}
+            className={accentClass}
+          />
+        </svg>
+        <span className={cn("relative z-10 flex items-center justify-center", confirmed && "text-thermal-cool")}>
+          {confirmed ? <CheckIcon className="size-3.5" /> : icon}
+        </span>
+      </div>
+      <span className="truncate text-[11px] leading-none">{label}</span>
+    </button>
+  )
+})
+
+const ActionsWidget = React.memo(function ActionsWidget({
+  snapshot,
+  colSpan,
+  rowSpan,
+  onSystemAction,
+}: {
+  snapshot: Snapshot | null
+  colSpan: number
+  rowSpan: number
+  onSystemAction: (action: SystemAction, scene?: string) => void
+}) {
+  const [boxRef, { w, h }] = useBoxSize<HTMLDivElement>()
+  const [clipSaved, setClipSaved] = React.useState(false)
+  const clipTimerRef = React.useRef<number | null>(null)
+  const effW = w || colSpan * 95
+  const effH = h || rowSpan * 95
+
+  React.useEffect(() => {
+    return () => {
+      if (clipTimerRef.current !== null) window.clearTimeout(clipTimerRef.current)
+    }
+  }, [])
+
+  const obs = snapshot?.obs
+  const obsConnected = Boolean(obs?.connected)
+
+  const handleSaveClip = React.useCallback(() => {
+    onSystemAction("obs_save_replay")
+    setClipSaved(true)
+    if (clipTimerRef.current !== null) window.clearTimeout(clipTimerRef.current)
+    clipTimerRef.current = window.setTimeout(() => {
+      clipTimerRef.current = null
+      setClipSaved(false)
+    }, 1200)
+  }, [onSystemAction])
+
+  // Compact 1-row bar mode
+  if (effH < 125) {
+    return (
+      <Card
+        ref={boxRef}
+        size="sm"
+        className="flex h-full min-h-0 items-center justify-between gap-2 overflow-hidden px-2.5 py-1.5"
+      >
+        <div className="grid min-w-0 flex-1 grid-cols-3 gap-1.5">
+          <HoldActionButton
+            label="Lock"
+            action="lock"
+            icon={<LockIcon className="size-3.5" />}
+            compact
+            onConfirm={onSystemAction}
+          />
+          <HoldActionButton
+            label="Display"
+            action="monitor_off"
+            icon={<MonitorOffIcon className="size-3.5" />}
+            compact
+            onConfirm={onSystemAction}
+          />
+          <HoldActionButton
+            label="Sleep"
+            action="sleep"
+            icon={<MoonIcon className="size-3.5" />}
+            compact
+            accentClass="stroke-thermal-warm"
+            onConfirm={onSystemAction}
+          />
+        </div>
+        {obsConnected && effW >= 340 ? (
+          <div className="flex shrink-0 items-center gap-1 border-l pl-2">
+            <Button
+              variant={obs?.recording ? "destructive" : "secondary"}
+              size="xs"
+              onClick={() => onSystemAction("obs_record")}
+            >
+              <VideoIcon data-icon="inline-start" />
+              Rec
+            </Button>
+            <Button
+              variant={obs?.streaming ? "destructive" : "secondary"}
+              size="xs"
+              onClick={() => onSystemAction("obs_stream")}
+            >
+              <RadioIcon data-icon="inline-start" />
+              Live
+            </Button>
+          </div>
+        ) : !obsConnected && effW >= 280 ? (
+          <span className="shrink-0 rounded-full border border-border/60 bg-muted/30 px-2 py-0.5 text-[10px] text-muted-foreground">
+            OBS offline
+          </span>
+        ) : null}
+      </Card>
+    )
+  }
+
+  const compactHold = effH < 190 && obsConnected
+
+  return (
+    <Card ref={boxRef} size="sm" className="flex h-full min-h-0 flex-col gap-2 overflow-hidden">
+      <CardHeader className="shrink-0">
+        <CardTitle className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+          <CommandIcon className="size-3.5 shrink-0" />
+          Controls
+        </CardTitle>
+        <CardAction>
+          {obsConnected ? (
+            <Badge
+              variant={obs?.recording || obs?.streaming ? "destructive" : "secondary"}
+              className="gap-1.5 text-[10px]"
+            >
+              <span
+                className={cn(
+                  "size-1.5 rounded-full",
+                  obs?.recording || obs?.streaming
+                    ? "bg-thermal-hot animate-pulse"
+                    : "bg-thermal-cool"
+                )}
+              />
+              {obs?.recording
+                ? obs.recordingPaused
+                  ? "OBS Paused"
+                  : "REC"
+                : obs?.streaming
+                  ? "LIVE"
+                  : "OBS"}
+            </Badge>
+          ) : (
+            <span className="inline-flex items-center gap-1 rounded-full border border-border/60 bg-muted/30 px-2 py-0.5 text-[10px] text-muted-foreground">
+              <span className="size-1.5 rounded-full bg-muted-foreground/45" />
+              OBS offline
+            </span>
+          )}
+        </CardAction>
+      </CardHeader>
+
+      <CardContent className="flex min-h-0 flex-1 flex-col justify-between gap-2 overflow-y-auto no-scrollbar">
+        <div className="grid shrink-0 grid-cols-3 gap-1.5">
+          <HoldActionButton
+            label="Lock"
+            action="lock"
+            icon={<LockIcon className="size-3.5" />}
+            compact={compactHold}
+            onConfirm={onSystemAction}
+          />
+          <HoldActionButton
+            label="Display"
+            action="monitor_off"
+            icon={<MonitorOffIcon className="size-3.5" />}
+            compact={compactHold}
+            onConfirm={onSystemAction}
+          />
+          <HoldActionButton
+            label="Sleep"
+            action="sleep"
+            icon={<MoonIcon className="size-3.5" />}
+            compact={compactHold}
+            accentClass="stroke-thermal-warm"
+            onConfirm={onSystemAction}
+          />
+        </div>
+
+        {obsConnected && obs && (
+          <div className="flex shrink-0 flex-col gap-1.5">
+            <div className={cn("grid gap-1.5", effW >= 290 ? "grid-cols-4" : "grid-cols-2")}>
+              <Button
+                variant={obs.recording ? "destructive" : "secondary"}
+                size="xs"
+                className="justify-center"
+                onClick={() => onSystemAction("obs_record")}
+              >
+                <VideoIcon data-icon="inline-start" />
+                Rec
+              </Button>
+              <Button
+                variant={obs.streaming ? "destructive" : "secondary"}
+                size="xs"
+                className="justify-center"
+                onClick={() => onSystemAction("obs_stream")}
+              >
+                <RadioIcon data-icon="inline-start" />
+                Stream
+              </Button>
+              <Button
+                variant={obs.replayBuffer ? "secondary" : "outline"}
+                size="xs"
+                className={cn(
+                  "justify-center",
+                  obs.replayBuffer && "border-thermal-cool/40 text-foreground"
+                )}
+                onClick={() => onSystemAction("obs_replay")}
+              >
+                <RotateCcwIcon data-icon="inline-start" />
+                Replay
+              </Button>
+              <Button
+                variant="secondary"
+                size="xs"
+                className="justify-center"
+                disabled={!obs.replayBuffer}
+                onClick={handleSaveClip}
+              >
+                {clipSaved ? (
+                  <CheckIcon data-icon="inline-start" className="text-thermal-cool" />
+                ) : (
+                  <SaveIcon data-icon="inline-start" />
+                )}
+                Save Clip
+              </Button>
+            </div>
+
+            {obs.scenes.length > 0 && (
+              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+                {obs.scenes.map((sceneName) => {
+                  const activeScene = sceneName === obs.scene
+                  return (
+                    <button
+                      key={sceneName}
+                      type="button"
+                      onClick={() => {
+                        if (!activeScene) onSystemAction("obs_scene", sceneName)
+                      }}
+                      className={cn(
+                        "inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] leading-tight transition-colors duration-150",
+                        activeScene
+                          ? "border-chart-3/50 bg-chart-3/12 font-medium text-foreground"
+                          : "border-border/70 bg-muted/30 text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          "size-1.5 shrink-0 rounded-full",
+                          activeScene ? "bg-chart-3" : "bg-muted-foreground/45"
+                        )}
+                      />
+                      <span className="max-w-28 truncate">{sceneName}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  )
+})
+
+/* ============================================================================
+ * 15. AI Agents Widget — active & recent local coding agent sessions
+ * ==========================================================================*/
+const EMPTY_AI_SESSIONS: AiSession[] = []
+
+function formatRelativeAge(sec: number): string {
+  if (sec < 45) return "now"
+  if (sec < 3600) return `${Math.max(1, Math.floor(sec / 60))}m`
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h`
+  return `${Math.floor(sec / 86400)}d`
+}
+
+const AiSessionsWidget = React.memo(function AiSessionsWidget({
+  snapshot,
+  colSpan,
+  rowSpan,
+}: {
+  snapshot: Snapshot | null
+  colSpan: number
+  rowSpan: number
+}) {
+  const [boxRef, { w, h }] = useBoxSize<HTMLDivElement>()
+  const effW = w || colSpan * 95
+  const effH = h || rowSpan * 95
+
+  const sessions = snapshot?.aiSessions ?? EMPTY_AI_SESSIONS
+  const activeCount = sessions.filter((s) => s.status === "active").length
+
+  if (effH < 125) {
+    const first = sessions[0]
+    return (
+      <Card
+        ref={boxRef}
+        size="sm"
+        className="flex h-full min-h-0 items-center justify-between gap-2 overflow-hidden px-3 py-2 text-xs tabular-nums"
+      >
+        <div className="flex min-w-0 items-center gap-1.5">
+          <BotIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          {first ? (
+            <>
+              <span
+                className={cn(
+                  "size-1.5 shrink-0 rounded-full",
+                  first.status === "active"
+                    ? "bg-thermal-cool animate-pulse"
+                    : "bg-muted-foreground/45"
+                )}
+              />
+              <Badge variant="secondary" className="shrink-0 text-[10px]">
+                {first.tool}
+              </Badge>
+              <span className="truncate font-medium">{first.project}</span>
+            </>
+          ) : (
+            <span className="truncate text-muted-foreground">No active AI sessions</span>
+          )}
+        </div>
+        {first && (
+          <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+            {formatRelativeAge(first.updatedAgoSec)}
+          </span>
+        )}
+      </Card>
+    )
+  }
+
+  const showCpu = effW >= 320
+  const showRam = effW >= 250
+
+  return (
+    <Card ref={boxRef} size="sm" className="flex h-full min-h-0 flex-col gap-2 overflow-hidden">
+      <CardHeader className="shrink-0">
+        <CardTitle className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+          <BotIcon className="size-3.5 shrink-0" />
+          AI Agents
+        </CardTitle>
+        <CardAction>
+          <Badge variant="secondary" className="gap-1.5 font-mono text-[10px] tabular-nums">
+            {activeCount > 0 && <span className="size-1.5 rounded-full bg-thermal-cool animate-pulse" />}
+            {activeCount > 0 ? `${activeCount} active` : sessions.length}
+          </Badge>
+        </CardAction>
+      </CardHeader>
+
+      <CardContent className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto no-scrollbar text-xs tabular-nums">
+        {sessions.length === 0 ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-1.5 text-center text-muted-foreground">
+            <BotIcon className="size-4 opacity-50" />
+            <span className="text-xs">No active AI sessions</span>
+          </div>
+        ) : (
+          sessions.map((s) => {
+            const isActive = s.status === "active"
+            return (
+              <div
+                key={s.id}
+                className="flex shrink-0 items-center justify-between gap-2 rounded-lg border bg-muted/25 px-2 py-1.5"
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                  <span
+                    className={cn(
+                      "size-1.5 shrink-0 rounded-full",
+                      isActive ? "bg-thermal-cool animate-pulse" : "bg-muted-foreground/45"
+                    )}
+                  />
+                  <span className="shrink-0 rounded-full border border-border/70 bg-secondary/75 px-1.5 py-0.5 text-[10px] font-medium leading-none text-foreground">
+                    {s.tool}
+                  </span>
+                  <span title={s.project} className="min-w-0 truncate font-medium text-foreground">
+                    {s.project}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] text-muted-foreground">
+                  {showCpu && s.cpuPct != null && s.cpuPct > 0 && (
+                    <span>{s.cpuPct.toFixed(1)}%</span>
+                  )}
+                  {showRam && s.ramMb != null && s.ramMb > 0 && (
+                    <span>{formatRamMb(Math.round(s.ramMb))}</span>
+                  )}
+                  <span className={cn("w-8 text-right", isActive && "text-foreground/85")}>
+                    {formatRelativeAge(s.updatedAgoSec)}
+                  </span>
+                </div>
+              </div>
+            )
+          })
+        )}
+      </CardContent>
+    </Card>
+  )
+})
+
 const EMPTY_PROCS: ProcEntry[] = []
 const EMPTY_SPIKES: SpikeEvent[] = []
+const EMPTY_FRAMETIMES: number[] = []
 
 export interface RenderWidgetProps {
   id: WidgetId
@@ -2309,9 +2992,11 @@ export interface RenderWidgetProps {
   range: RangeKey
   onRangeChange: (r: RangeKey) => void
   activePoints: ChartPoint[]
+  frametimePoints?: number[]
   cpuStats: MetricStats
   onMediaAction: (action: MediaAction, sourceId?: string) => void
   onAudioChange: (patch: AudioPatch) => void
+  onSystemAction: (action: SystemAction, scene?: string) => void
 }
 
 export const PanelWidgetRenderer = React.memo(function PanelWidgetRenderer({
@@ -2322,9 +3007,11 @@ export const PanelWidgetRenderer = React.memo(function PanelWidgetRenderer({
   range,
   onRangeChange,
   activePoints,
+  frametimePoints = EMPTY_FRAMETIMES,
   cpuStats,
   onMediaAction,
   onAudioChange,
+  onSystemAction,
 }: RenderWidgetProps) {
   switch (id) {
     case "cpu":
@@ -2387,6 +3074,32 @@ export const PanelWidgetRenderer = React.memo(function PanelWidgetRenderer({
           colSpan={colSpan}
           rowSpan={rowSpan}
           onAudioChange={onAudioChange}
+        />
+      )
+    case "fps":
+      return (
+        <FpsWidget
+          snapshot={snapshot}
+          frametimePoints={frametimePoints}
+          colSpan={colSpan}
+          rowSpan={rowSpan}
+        />
+      )
+    case "actions":
+      return (
+        <ActionsWidget
+          snapshot={snapshot}
+          colSpan={colSpan}
+          rowSpan={rowSpan}
+          onSystemAction={onSystemAction}
+        />
+      )
+    case "ai":
+      return (
+        <AiSessionsWidget
+          snapshot={snapshot}
+          colSpan={colSpan}
+          rowSpan={rowSpan}
         />
       )
     case "clock":

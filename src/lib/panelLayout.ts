@@ -7,11 +7,14 @@ const STORAGE_KEY_V2 = "sensr-panel-layout-v2"
 export type WidgetId =
   | "cpu"
   | "gpu"
+  | "fps"
   | "system"
   | "chart"
   | "procs"
   | "deck"
   | "mixer"
+  | "actions"
+  | "ai"
   | "clock"
   | "ram"
   | "network"
@@ -122,6 +125,33 @@ export const WIDGET_CATALOG: Record<WidgetId, WidgetMeta> = {
     minColSpan: 2,
     minRowSpan: 1,
   },
+  fps: {
+    id: "fps",
+    title: "FPS",
+    description: "RTSS FPS, 1% low & frametime",
+    defaultColSpan: 4,
+    defaultRowSpan: 2,
+    minColSpan: 1,
+    minRowSpan: 1,
+  },
+  actions: {
+    id: "actions",
+    title: "Controls",
+    description: "Lock, display, sleep & OBS",
+    defaultColSpan: 4,
+    defaultRowSpan: 2,
+    minColSpan: 2,
+    minRowSpan: 1,
+  },
+  ai: {
+    id: "ai",
+    title: "AI Agents",
+    description: "Active coding agent sessions",
+    defaultColSpan: 4,
+    defaultRowSpan: 2,
+    minColSpan: 2,
+    minRowSpan: 1,
+  },
   clock: {
     id: "clock",
     title: "Clock",
@@ -181,11 +211,14 @@ export const WIDGET_CATALOG: Record<WidgetId, WidgetMeta> = {
 export const WIDGET_ORDER: WidgetId[] = [
   "cpu",
   "gpu",
+  "fps",
   "system",
   "chart",
   "procs",
   "deck",
   "mixer",
+  "actions",
+  "ai",
   "clock",
   "ram",
   "network",
@@ -213,11 +246,12 @@ export const PANEL_TEMPLATES: PanelTemplate[] = [
   {
     id: "gaming",
     name: "Gaming",
-    description: "CPU, GPU, network, mixer & media",
+    description: "CPU, GPU, RTSS FPS, network & mixer",
     items: [
-      { id: "cpu", col: 1, row: 1, colSpan: 4, rowSpan: 2 },
-      { id: "gpu", col: 5, row: 1, colSpan: 4, rowSpan: 2 },
-      { id: "network", col: 9, row: 1, colSpan: 4, rowSpan: 2 },
+      { id: "cpu", col: 1, row: 1, colSpan: 3, rowSpan: 2 },
+      { id: "gpu", col: 4, row: 1, colSpan: 3, rowSpan: 2 },
+      { id: "fps", col: 7, row: 1, colSpan: 3, rowSpan: 2 },
+      { id: "network", col: 10, row: 1, colSpan: 3, rowSpan: 2 },
       { id: "chart", col: 1, row: 3, colSpan: 7, rowSpan: 4 },
       { id: "mixer", col: 8, row: 3, colSpan: 5, rowSpan: 2 },
       { id: "deck", col: 8, row: 5, colSpan: 5, rowSpan: 2 },
@@ -246,6 +280,20 @@ export const PANEL_TEMPLATES: PanelTemplate[] = [
       { id: "gpu", col: 9, row: 1, colSpan: 4, rowSpan: 3 },
       { id: "deck", col: 1, row: 4, colSpan: 6, rowSpan: 3 },
       { id: "mixer", col: 7, row: 4, colSpan: 6, rowSpan: 3 },
+    ],
+  },
+  {
+    id: "creator-dev",
+    name: "Creator & Dev",
+    description: "AI agents, OBS controls, mixer & procs",
+    items: [
+      { id: "cpu", col: 1, row: 1, colSpan: 3, rowSpan: 2 },
+      { id: "gpu", col: 4, row: 1, colSpan: 3, rowSpan: 2 },
+      { id: "ai", col: 7, row: 1, colSpan: 6, rowSpan: 2 },
+      { id: "actions", col: 1, row: 3, colSpan: 6, rowSpan: 2 },
+      { id: "mixer", col: 7, row: 3, colSpan: 6, rowSpan: 2 },
+      { id: "deck", col: 1, row: 5, colSpan: 6, rowSpan: 2 },
+      { id: "procs", col: 7, row: 5, colSpan: 6, rowSpan: 2 },
     ],
   },
 ]

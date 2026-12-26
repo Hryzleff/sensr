@@ -41,6 +41,7 @@ import type {
   MetricStats,
   RangeKey,
   Snapshot,
+  SystemAction,
   ThemeMode,
 } from "@/types"
 
@@ -51,6 +52,7 @@ interface PanelViewProps {
   range: RangeKey
   onRangeChange: (r: RangeKey) => void
   activePoints: ChartPoint[]
+  frametimePoints: number[]
   cpuStats: MetricStats
   theme: ThemeMode
   onCycleTheme: () => void
@@ -60,6 +62,7 @@ interface PanelViewProps {
   health: HealthResponse | null
   onMediaAction: (action: MediaAction, sourceId?: string) => void
   onAudioChange: (patch: AudioPatch) => void
+  onSystemAction: (action: SystemAction, scene?: string) => void
 }
 
 const GRID_GAP_PX = 10
@@ -101,8 +104,12 @@ function getMobileCardHeight(id: WidgetId): number {
       return 220
     case "mixer":
       return 210
+    case "actions":
+      return 190
     case "procs":
       return 185
+    case "ai":
+      return 176
     case "deck":
       return 175
     case "disks":
@@ -112,6 +119,8 @@ function getMobileCardHeight(id: WidgetId): number {
       return 168
     case "system":
       return 165
+    case "fps":
+      return 156
     default:
       return 148
   }
@@ -232,6 +241,7 @@ export function PanelView({
   range,
   onRangeChange,
   activePoints,
+  frametimePoints,
   cpuStats,
   theme,
   onCycleTheme,
@@ -241,6 +251,7 @@ export function PanelView({
   health,
   onMediaAction,
   onAudioChange,
+  onSystemAction,
 }: PanelViewProps) {
   const config = React.useSyncExternalStore(
     panelLayoutStore.subscribe,
@@ -744,9 +755,11 @@ export function PanelView({
                     range={range}
                     onRangeChange={onRangeChange}
                     activePoints={activePoints}
+                    frametimePoints={frametimePoints}
                     cpuStats={cpuStats}
                     onMediaAction={onMediaAction}
                     onAudioChange={onAudioChange}
+                    onSystemAction={onSystemAction}
                   />
                 </div>
                 {editMode && (
@@ -849,9 +862,11 @@ export function PanelView({
                     range={range}
                     onRangeChange={onRangeChange}
                     activePoints={activePoints}
+                    frametimePoints={frametimePoints}
                     cpuStats={cpuStats}
                     onMediaAction={onMediaAction}
                     onAudioChange={onAudioChange}
+                    onSystemAction={onSystemAction}
                   />
                 </div>
 
@@ -974,7 +989,7 @@ export function PanelView({
             {/* (b) Layout Templates */}
             <div className="flex flex-col gap-2">
               <span className="text-xs font-medium text-muted-foreground">Layout Templates</span>
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                 {PANEL_TEMPLATES.map((tpl) => (
                   <button
                     key={tpl.id}

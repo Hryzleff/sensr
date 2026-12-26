@@ -106,6 +106,45 @@ export interface AudioPatch {
   outputId?: string
 }
 
+export interface RtssInfo {
+  active: boolean
+  app: string
+  fps: number
+  frametimeMs: number
+  min1PctFps?: number | null
+  api: string
+}
+
+export interface ObsState {
+  connected: boolean
+  recording: boolean
+  recordingPaused: boolean
+  streaming: boolean
+  replayBuffer: boolean
+  scene: string
+  scenes: string[]
+}
+
+export interface AiSession {
+  id: string
+  tool: string
+  project: string
+  status: "active" | "recent" | string
+  updatedAgoSec: number
+  cpuPct?: number | null
+  ramMb?: number | null
+}
+
+export type SystemAction =
+  | "lock"
+  | "monitor_off"
+  | "sleep"
+  | "obs_record"
+  | "obs_stream"
+  | "obs_replay"
+  | "obs_save_replay"
+  | "obs_scene"
+
 export interface ThermalAlert {
   id: string
   severity: "warning" | "critical"
@@ -150,6 +189,9 @@ export interface Snapshot {
   audio: AudioState
   alerts: ThermalAlert[]
   foregroundApp?: string | null
+  rtss?: RtssInfo
+  obs?: ObsState
+  aiSessions?: AiSession[]
 }
 
 export interface ChartPoint {

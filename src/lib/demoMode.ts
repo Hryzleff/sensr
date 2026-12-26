@@ -56,6 +56,35 @@ interface DemoMediaState {
   sources: DemoMediaSource[]
 }
 
+interface DemoRtssInfo {
+  active: boolean
+  app: string
+  fps: number
+  frametimeMs: number
+  min1PctFps: number | null
+  api: string
+}
+
+interface DemoObsState {
+  connected: boolean
+  recording: boolean
+  recordingPaused: boolean
+  streaming: boolean
+  replayBuffer: boolean
+  scene: string
+  scenes: string[]
+}
+
+interface DemoAiSession {
+  id: string
+  tool: string
+  project: string
+  status: "active" | "recent"
+  updatedAgoSec: number
+  cpuPct: number | null
+  ramMb: number | null
+}
+
 interface DemoSnapshot {
   ts: number
   hardware: {
@@ -117,6 +146,9 @@ interface DemoSnapshot {
   audio: DemoAudioState
   alerts: Array<{ id: string; severity: "warning" | "critical"; title: string; detail: string }>
   foregroundApp: string | null
+  rtss: DemoRtssInfo
+  obs: DemoObsState
+  aiSessions: DemoAiSession[]
 }
 
 interface DemoChartPoint {
@@ -176,7 +208,7 @@ interface DemoSourceSlot {
 
 type CoverVariant = "nightcall" | "sunset" | "neon" | "radio"
 
-const DEMO_LAYOUT_STORAGE_KEY = "sensr-demo-layout-v2"
+const DEMO_LAYOUT_STORAGE_KEY = "sensr-demo-layout-v3"
 
 const DEFAULT_DEMO_LAYOUT: DemoPanelConfig = {
   version: 2,
@@ -205,6 +237,20 @@ const DEFAULT_DEMO_LAYOUT: DemoPanelConfig = {
         { id: "gpu", col: 4, row: 5, colSpan: 3, rowSpan: 2 },
         { id: "ram", col: 7, row: 5, colSpan: 3, rowSpan: 2 },
         { id: "clock", col: 10, row: 5, colSpan: 3, rowSpan: 2 },
+      ],
+    },
+    {
+      id: "page-gaming-dev",
+      name: "Gaming & Dev",
+      items: [
+        { id: "cpu", col: 1, row: 1, colSpan: 3, rowSpan: 2 },
+        { id: "gpu", col: 4, row: 1, colSpan: 3, rowSpan: 2 },
+        { id: "fps", col: 7, row: 1, colSpan: 3, rowSpan: 2 },
+        { id: "network", col: 10, row: 1, colSpan: 3, rowSpan: 2 },
+        { id: "actions", col: 1, row: 3, colSpan: 6, rowSpan: 2 },
+        { id: "ai", col: 7, row: 3, colSpan: 6, rowSpan: 2 },
+        { id: "deck", col: 1, row: 5, colSpan: 6, rowSpan: 2 },
+        { id: "mixer", col: 7, row: 5, colSpan: 6, rowSpan: 2 },
       ],
     },
   ],
@@ -473,6 +519,28 @@ export function installDemoMode(): void {
   let activeSourceId = "spotify"
   let thumbVer = 1
 
+  const obsState: DemoObsState = {
+    connected: true,
+    recording: false,
+    recordingPaused: false,
+    streaming: false,
+    replayBuffer: true,
+    scene: "Gameplay",
+    scenes: ["Gameplay", "Desk Cam", "BRB"],
+  }
+
+  function cloneObsState(): DemoObsState {
+    return {
+      connected: obsState.connected,
+      recording: obsState.recording,
+      recordingPaused: obsState.recordingPaused,
+      streaming: obsState.streaming,
+      replayBuffer: obsState.replayBuffer,
+      scene: obsState.scene,
+      scenes: [...obsState.scenes],
+    }
+  }
+
   function getActiveSource(): DemoSourceSlot {
     return mediaSources.find((s) => s.id === activeSourceId) ?? mediaSources[0]
   }
@@ -536,6 +604,10 @@ export function installDemoMode(): void {
     downTotalGb = round1(downTotalGb + downMbps / 8000)
     upTotalGb = round1(upTotalGb + upMbps / 8000)
     const ramUsed = round1(16.4 + c * 0.2)
+    const elapsedSec = Math.floor((ts - startedAt) / 1000)
+    const fps = round1(141.0 + Math.sin(tickN * 0.6) * 5.2 + Math.cos(tickN * 1.15) * 1.8)
+    const frametimeMs = round1(1000 / fps)
+    const min1PctFps = round1(113.0 + Math.sin(tickN * 0.45) * 3.8 + Math.cos(tickN * 0.9) * 1.2)
 
     return {
       ts,
@@ -667,6 +739,44 @@ export function installDemoMode(): void {
       audio: cloneAudioState(),
       alerts: [],
       foregroundApp: "Cyberpunk2077",
+      rtss: {
+        active: true,
+        app: "Cyberpunk2077",
+        fps,
+        frametimeMs,
+        min1PctFps,
+        api: "DX12",
+      },
+      obs: cloneObsState(),
+      aiSessions: [
+        {
+          id: "antigravity-sensr",
+          tool: "Antigravity",
+          project: "sensr",
+          status: "active",
+          updatedAgoSec: (tickN % 6) + 1,
+          cpuPct: round1(4.2 + Math.abs(s) * 2.1),
+          ramMb: 418,
+        },
+        {
+          id: "claude-shader-lab",
+          tool: "Claude Code",
+          project: "shader-lab",
+          status: "active",
+          updatedAgoSec: 14 + (tickN % 12),
+          cpuPct: round1(2.6 + Math.abs(c) * 1.4),
+          ramMb: 286,
+        },
+        {
+          id: "codex-audio-dsp",
+          tool: "Codex",
+          project: "audio-dsp",
+          status: "recent",
+          updatedAgoSec: 840 + elapsedSec,
+          cpuPct: null,
+          ramMb: null,
+        },
+      ],
     }
   }
 
@@ -1000,6 +1110,55 @@ export function installDemoMode(): void {
       const nextMedia = cloneMediaState()
       broadcastSse("media", nextMedia)
       return jsonResponse({ ok: true, media: nextMedia })
+    }
+
+    if (method === "POST" && path === "/api/action") {
+      const body = (await readJsonBody(input, init)) as {
+        action?: unknown
+        scene?: unknown
+      }
+      const action = typeof body.action === "string" ? body.action : ""
+
+      switch (action) {
+        case "obs_record": {
+          obsState.recording = !obsState.recording
+          if (!obsState.recording) obsState.recordingPaused = false
+          const nextObs = cloneObsState()
+          broadcastSse("obs", nextObs)
+          return jsonResponse({ ok: true, obs: nextObs })
+        }
+        case "obs_stream": {
+          obsState.streaming = !obsState.streaming
+          const nextObs = cloneObsState()
+          broadcastSse("obs", nextObs)
+          return jsonResponse({ ok: true, obs: nextObs })
+        }
+        case "obs_replay": {
+          obsState.replayBuffer = !obsState.replayBuffer
+          const nextObs = cloneObsState()
+          broadcastSse("obs", nextObs)
+          return jsonResponse({ ok: true, obs: nextObs })
+        }
+        case "obs_save_replay": {
+          const nextObs = cloneObsState()
+          broadcastSse("obs", nextObs)
+          return jsonResponse({ ok: true, obs: nextObs })
+        }
+        case "obs_scene": {
+          if (typeof body.scene === "string" && obsState.scenes.includes(body.scene)) {
+            obsState.scene = body.scene
+          }
+          const nextObs = cloneObsState()
+          broadcastSse("obs", nextObs)
+          return jsonResponse({ ok: true, obs: nextObs })
+        }
+        case "lock":
+        case "monitor_off":
+        case "sleep":
+          return jsonResponse({ ok: true, obs: cloneObsState() })
+        default:
+          return jsonResponse({ ok: false, error: "unknown action" }, 400)
+      }
     }
 
     if (method === "POST" && path === "/api/elevate") {

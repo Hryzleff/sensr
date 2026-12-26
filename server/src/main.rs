@@ -1,16 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod actions;
+mod ai_sessions;
 mod audio;
 mod media;
 mod probe;
+mod rtss;
 mod sysinfo;
 mod tray;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_dist.rs"));
 
+use actions::{execute_system_action, ObsHub, ObsState};
+use ai_sessions::{AiSession, AiSessionScanner};
 use audio::{AudioHub, AudioState};
 use media::{MediaHub, MediaState};
 use probe::ProbeManager;
+use rtss::{RtssInfo, RtssReader};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::env;
@@ -262,6 +268,9 @@ struct Snapshot {
     audio: AudioState,
     alerts: Vec<ThermalAlert>,
     foreground_app: Option<String>,
+    rtss: RtssInfo,
+    obs: ObsState,
+    ai_sessions: Vec<AiSession>,
 }
 
 #[derive(Clone, Serialize)]
@@ -482,6 +491,13 @@ struct AudioCmdBody {
     output_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActionCmdBody {
+    action: String,
+    scene: Option<String>,
+}
+
 // --- Sensor Helpers ---
 fn bytes_per_sec_to_mbps(val: Option<f64>) -> f64 {
     let bytes = val.unwrap_or(0.0).max(0.0);
@@ -698,6 +714,9 @@ fn build_snapshot(
     media: MediaState,
     audio: AudioState,
     foreground_app: Option<String>,
+    rtss: RtssInfo,
+    obs: ObsState,
+    ai_sessions: Vec<AiSession>,
 ) -> Snapshot {
     let rval = |s: Option<&FlatSensor>| s.and_then(|x| x.value).map(round1);
 
@@ -959,6 +978,9 @@ fn build_snapshot(
         audio,
         alerts,
         foreground_app,
+        rtss,
+        obs,
+        ai_sessions,
     }
 }
 
@@ -1266,8 +1288,11 @@ struct AppState {
     proc_mon: Mutex<(ProcessMonitor, CachedProcs)>,
     vol_cache: Mutex<VolumeCache>,
     spikes: Mutex<SpikeTracker>,
+    rtss: Mutex<RtssReader>,
+    ai_sessions: Mutex<AiSessionScanner>,
     audio_hub: AudioHub,
     media_hub: MediaHub,
+    obs_hub: ObsHub,
 }
 
 fn is_valid_layout_value(val: &serde_json::Value) -> bool {
@@ -1329,6 +1354,20 @@ fn broadcast_media(state: &AppState, media: &MediaState) {
     state.cond.notify_all();
 }
 
+fn broadcast_obs(state: &AppState, obs: &ObsState) {
+    let frame = format!(
+        "event: obs\ndata: {}\n\n",
+        serde_json::to_string(obs).unwrap_or_default()
+    );
+    let mut guard = state.live.lock().unwrap();
+    if let Some(ref mut snap) = guard.last_snapshot {
+        snap.obs = obs.clone();
+    }
+    guard.seq += 1;
+    guard.last_event_frame = Some(frame);
+    state.cond.notify_all();
+}
+
 fn collect_full_snapshot(state: &AppState) -> Result<Snapshot, String> {
     let reading = state.probe.lock().unwrap().poll()?;
     let flat: Vec<FlatSensor> = reading
@@ -1365,6 +1404,13 @@ fn collect_full_snapshot(state: &AppState) -> Result<Snapshot, String> {
     let audio = state.audio_hub.snapshot();
     let media = state.media_hub.snapshot();
     let foreground_app = get_foreground_app();
+    let rtss = state
+        .rtss
+        .lock()
+        .unwrap()
+        .poll(foreground_app.as_deref());
+    let obs = state.obs_hub.snapshot();
+    let ai_sessions = state.ai_sessions.lock().unwrap().get(&top_procs);
 
     let cpu_tctl = find_cpu_temp(&flat).and_then(|s| s.value);
     let cpu_pwr = find_cpu_power(&flat).and_then(|s| s.value).map(round1);
@@ -1385,6 +1431,9 @@ fn collect_full_snapshot(state: &AppState) -> Result<Snapshot, String> {
         media,
         audio,
         foreground_app,
+        rtss,
+        obs,
+        ai_sessions,
     ))
 }
 
@@ -1938,6 +1987,65 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         false,
                     )
                 }
+                "/api/action" => {
+                    let Ok(cmd) = serde_json::from_slice::<ActionCmdBody>(&req.body) else {
+                        let _ = write_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json; charset=utf-8",
+                            "no-store",
+                            br#"{"ok":false,"error":"bad json"}"#,
+                            keep_alive,
+                            false,
+                        );
+                        if !keep_alive {
+                            return;
+                        }
+                        continue;
+                    };
+                    match execute_system_action(&cmd.action, cmd.scene.as_deref(), &state.obs_hub) {
+                        Ok(Some(obs)) => {
+                            broadcast_obs(&state, &obs);
+                            let body = serde_json::to_vec(
+                                &serde_json::json!({ "ok": true, "obs": obs }),
+                            )
+                            .unwrap_or_default();
+                            write_response(
+                                &mut stream,
+                                "200 OK",
+                                "application/json; charset=utf-8",
+                                "no-store",
+                                &body,
+                                keep_alive,
+                                false,
+                            )
+                        }
+                        Ok(None) => write_response(
+                            &mut stream,
+                            "200 OK",
+                            "application/json; charset=utf-8",
+                            "no-store",
+                            br#"{"ok":true}"#,
+                            keep_alive,
+                            false,
+                        ),
+                        Err(e) => {
+                            let body = serde_json::to_vec(
+                                &serde_json::json!({ "ok": false, "error": e }),
+                            )
+                            .unwrap_or_default();
+                            write_response(
+                                &mut stream,
+                                "400 Bad Request",
+                                "application/json; charset=utf-8",
+                                "no-store",
+                                &body,
+                                keep_alive,
+                                false,
+                            )
+                        }
+                    }
+                }
                 "/api/elevate" => {
                     if !state.elevated {
                         let _ = thread::Builder::new().name("elevate".into()).spawn(|| {
@@ -2210,36 +2318,46 @@ fn main() {
     };
 
     let elevated = tray::is_elevated();
-    let state = Arc::new(AppState {
-        started_at: Instant::now(),
-        port,
-        elevated,
-        dist_override,
-        history_dir,
-        layout_path,
-        panel_layout: Mutex::new(initial_layout),
-        probe: Mutex::new(ProbeManager::new(&data_dir)),
-        live: Mutex::new(LiveState {
-            clients: 0,
-            seq: 0,
-            last_snapshot: None,
-            last_error: None,
-            buffer: VecDeque::with_capacity(MAX_LIVE_POINTS),
-            last_event_frame: None,
-        }),
-        cond: Condvar::new(),
-        csv_cache: Mutex::new(CsvCache::new()),
-        proc_mon: Mutex::new((
-            ProcessMonitor::new(),
-            CachedProcs {
-                at: None,
-                list: Vec::new(),
-            },
-        )),
-        vol_cache: Mutex::new(VolumeCache::new()),
-        spikes: Mutex::new(SpikeTracker::load(spikes_path)),
-        audio_hub: AudioHub::spawn(),
-        media_hub: MediaHub::spawn(),
+    let state = Arc::new_cyclic(|weak| {
+        let obs_weak = weak.clone();
+        AppState {
+            started_at: Instant::now(),
+            port,
+            elevated,
+            dist_override,
+            history_dir,
+            layout_path,
+            panel_layout: Mutex::new(initial_layout),
+            probe: Mutex::new(ProbeManager::new(&data_dir)),
+            live: Mutex::new(LiveState {
+                clients: 0,
+                seq: 0,
+                last_snapshot: None,
+                last_error: None,
+                buffer: VecDeque::with_capacity(MAX_LIVE_POINTS),
+                last_event_frame: None,
+            }),
+            cond: Condvar::new(),
+            csv_cache: Mutex::new(CsvCache::new()),
+            proc_mon: Mutex::new((
+                ProcessMonitor::new(),
+                CachedProcs {
+                    at: None,
+                    list: Vec::new(),
+                },
+            )),
+            vol_cache: Mutex::new(VolumeCache::new()),
+            spikes: Mutex::new(SpikeTracker::load(spikes_path)),
+            rtss: Mutex::new(RtssReader::new()),
+            ai_sessions: Mutex::new(AiSessionScanner::new()),
+            audio_hub: AudioHub::spawn(),
+            media_hub: MediaHub::spawn(),
+            obs_hub: ObsHub::spawn(data_dir.clone(), move |obs| {
+                if let Some(st) = obs_weak.upgrade() {
+                    broadcast_obs(&st, &obs);
+                }
+            }),
+        }
     });
 
     spawn_poller(Arc::clone(&state));
