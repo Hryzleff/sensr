@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const ACTIVE_FILE_THRESHOLD_SEC: u64 = 90;
 const SUBAGENT_WAITING_THRESHOLD_SEC: u64 = 120;
 const OPENCODE_STALE_BUSY_CAP_SEC: u64 = 7_200;
-const CACHE_TTL_SEC: u64 = 3;
+const CACHE_TTL_SEC: u64 = 2;
 const MAX_SESSIONS: usize = 8;
 const MAX_SUBAGENTS: usize = 8;
 
@@ -486,6 +486,7 @@ struct OpenCodeRow {
     directory: String,
     agent: String,
     busy_active: bool,
+    time_busy_ms: i64,
     age_sec: u64,
 }
 
@@ -522,11 +523,13 @@ fn scan_opencode(home: &Path, appdata: Option<&Path>, now: SystemTime, out: &mut
     }
 
     let now_s = now_unix_secs(now);
+    // Note: OpenCode sets `time_suspended` while a busy turn awaits async LLM/tool/subagent completion,
+    // so we MUST NOT filter out `time_suspended IS NOT NULL`!
     let mut stmt = match conn.prepare(
         "SELECT id, COALESCE(parent_id, ''), COALESCE(title, ''), COALESCE(directory, ''), \
          COALESCE(agent, ''), time_busy, time_idle, COALESCE(time_updated, 0) \
          FROM session_v2 \
-         WHERE time_archived IS NULL AND time_suspended IS NULL \
+         WHERE time_archived IS NULL \
          ORDER BY time_updated DESC \
          LIMIT 64",
     ) {
@@ -560,14 +563,19 @@ fn scan_opencode(home: &Path, appdata: Option<&Path>, now: SystemTime, out: &mut
         // Strictly active: time_busy > time_idle (or time_idle IS NULL) AND recent enough not to be a crashed zombie
         let busy_active = match (time_busy, time_idle) {
             (Some(b), Some(idle)) => {
-                b > idle && (now_s - unix_ms_or_sec_to_secs(b)).max(0) as u64 <= OPENCODE_STALE_BUSY_CAP_SEC
+                b > idle
+                    && (now_s - unix_ms_or_sec_to_secs(b)).max(0) as u64 <= OPENCODE_STALE_BUSY_CAP_SEC
             }
             (Some(b), None) => {
                 (now_s - unix_ms_or_sec_to_secs(b)).max(0) as u64 <= OPENCODE_STALE_BUSY_CAP_SEC
             }
             _ => false,
         };
-        let ref_ts = time_busy.unwrap_or(time_updated);
+        let ref_ts = if time_updated > 0 {
+            time_updated
+        } else {
+            time_busy.unwrap_or(0)
+        };
         let age_sec = (now_s - unix_ms_or_sec_to_secs(ref_ts)).max(0) as u64;
 
         let row = OpenCodeRow {
@@ -576,6 +584,7 @@ fn scan_opencode(home: &Path, appdata: Option<&Path>, now: SystemTime, out: &mut
             directory,
             agent,
             busy_active,
+            time_busy_ms: time_busy.unwrap_or(0),
             age_sec,
         };
         if !parent_id.is_empty() {
@@ -592,24 +601,32 @@ fn scan_opencode(home: &Path, appdata: Option<&Path>, now: SystemTime, out: &mut
 
         if let Some(kids) = children_by_parent.get(parent_id) {
             for kid in kids {
-                if !kid.busy_active {
+                let same_turn_child =
+                    p.busy_active && p.time_busy_ms > 0 && kid.time_busy_ms >= p.time_busy_ms;
+                if !kid.busy_active && !same_turn_child {
                     continue;
                 }
-                has_busy_child = true;
+                if kid.busy_active {
+                    has_busy_child = true;
+                }
                 if kid.age_sec < best_age {
                     best_age = kid.age_sec;
                 }
-                let name = if !kid.agent.trim().is_empty() {
-                    truncate_label(&kid.agent, 28)
-                } else if !kid.title.trim().is_empty() {
-                    truncate_label(&kid.title, 28)
+                let t = kid.title.trim();
+                let a = kid.agent.trim();
+                let name = if !t.is_empty() && !a.is_empty() && !t.eq_ignore_ascii_case(a) {
+                    truncate_label(&format!("{a}: {t}"), 30)
+                } else if !t.is_empty() {
+                    truncate_label(t, 30)
+                } else if !a.is_empty() {
+                    truncate_label(a, 30)
                 } else {
                     "Subagent".to_string()
                 };
                 nested.push(AiSubagent {
                     id: kid.id.clone(),
                     name,
-                    status: "running",
+                    status: if kid.busy_active { "running" } else { "waiting" },
                 });
             }
         }
@@ -617,6 +634,11 @@ fn scan_opencode(home: &Path, appdata: Option<&Path>, now: SystemTime, out: &mut
         if !p.busy_active && !has_busy_child {
             continue;
         }
+        nested.sort_by(|a, b| {
+            let a_run = a.status == "running";
+            let b_run = b.status == "running";
+            b_run.cmp(&a_run).then_with(|| a.name.cmp(&b.name))
+        });
         nested.truncate(MAX_SUBAGENTS);
 
         let raw_title = if !p.title.trim().is_empty() {
@@ -1012,5 +1034,71 @@ mod tests {
         assert!(ts > 1_790_000_000);
         let ts_off = parse_utc_timestamp_secs("2026-12-27 02:17:33+03:00").unwrap();
         assert_eq!(ts, ts_off);
+    }
+
+    #[test]
+    fn opencode_detects_busy_with_time_suspended_and_nested_subagents() {
+        let tmp = env::temp_dir().join(format!(
+            "sensr_oc_unit_{}",
+            now_unix_secs(SystemTime::now())
+        ));
+        let oc_dir = tmp.join(".local").join("share").join("opencode");
+        fs::create_dir_all(&oc_dir).unwrap();
+        let db_path = oc_dir.join("opencode.db");
+        let conn = Connection::open(&db_path).unwrap();
+        let now_ms = now_unix_secs(SystemTime::now()) * 1000;
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT, agent TEXT,
+                time_busy INTEGER, time_idle INTEGER, time_updated INTEGER,
+                time_archived INTEGER, time_suspended INTEGER
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_v2 VALUES (?1, NULL, ?2, ?3, 'build', ?4, NULL, ?5, NULL, ?6)",
+            rusqlite::params![
+                "ses_active",
+                "Как ИИ стать лучше",
+                "C:/Users/mgnrk",
+                now_ms - 15_000,
+                now_ms - 2_000,
+                now_ms - 14_999
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_v2 VALUES (?1, 'ses_active', ?2, ?3, 'general', ?4, ?5, ?5, NULL, NULL)",
+            rusqlite::params![
+                "ses_child_done",
+                "Загадать число 1-100",
+                "C:/Users/mgnrk",
+                now_ms - 12_000,
+                now_ms - 10_000
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_v2 VALUES (?1, NULL, 'Old Idle', ?2, 'build', ?3, ?4, ?4, NULL, NULL)",
+            rusqlite::params![
+                "ses_old",
+                "C:/Users/mgnrk",
+                now_ms - 90_000,
+                now_ms - 60_000
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut out = Vec::new();
+        scan_opencode(&tmp, None, SystemTime::now(), &mut out);
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].tool, "OpenCode");
+        assert_eq!(out[0].title, "Как ИИ стать лучше");
+        assert_eq!(out[0].subagents.len(), 1);
+        assert_eq!(out[0].subagents[0].name, "general: Загадать число 1-100");
+        assert_eq!(out[0].subagents[0].status, "waiting");
     }
 }
