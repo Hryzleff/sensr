@@ -8,6 +8,7 @@ import {
   ClockIcon,
   CommandIcon,
   CpuIcon,
+  CornerDownRightIcon,
   FanIcon,
   FlameIcon,
   GaugeIcon,
@@ -2849,7 +2850,7 @@ const ActionsWidget = React.memo(function ActionsWidget({
 })
 
 /* ============================================================================
- * 15. AI Agents Widget — active & recent local coding agent sessions
+ * 15. AI Agents Widget — strictly active coding agent sessions + nested subagents
  * ==========================================================================*/
 const EMPTY_AI_SESSIONS: AiSession[] = []
 
@@ -2873,11 +2874,21 @@ const AiSessionsWidget = React.memo(function AiSessionsWidget({
   const effW = w || colSpan * 95
   const effH = h || rowSpan * 95
 
-  const sessions = snapshot?.aiSessions ?? EMPTY_AI_SESSIONS
-  const activeCount = sessions.filter((s) => s.status === "active").length
+  const rawSessions = snapshot?.aiSessions ?? EMPTY_AI_SESSIONS
+  const sessions = React.useMemo(
+    () => rawSessions.filter((s) => s.status === "active"),
+    [rawSessions]
+  )
+  const activeCount = sessions.length
+  const totalSubagents = React.useMemo(
+    () => sessions.reduce((acc, s) => acc + (s.subagents?.length ?? 0), 0),
+    [sessions]
+  )
 
   if (effH < 125) {
     const first = sessions[0]
+    const firstLabel = first ? first.title || first.project : ""
+    const subCount = first?.subagents?.length ?? 0
     return (
       <Card
         ref={boxRef}
@@ -2888,21 +2899,21 @@ const AiSessionsWidget = React.memo(function AiSessionsWidget({
           <BotIcon className="size-3.5 shrink-0 text-muted-foreground" />
           {first ? (
             <>
-              <span
-                className={cn(
-                  "size-1.5 shrink-0 rounded-full",
-                  first.status === "active"
-                    ? "bg-thermal-cool animate-pulse"
-                    : "bg-muted-foreground/45"
-                )}
-              />
+              <span className="size-1.5 shrink-0 rounded-full bg-thermal-cool animate-pulse" />
               <Badge variant="secondary" className="shrink-0 text-[10px]">
                 {first.tool}
               </Badge>
-              <span className="truncate font-medium">{first.project}</span>
+              <span title={firstLabel} className="truncate font-medium">
+                {firstLabel}
+              </span>
+              {subCount > 0 && (
+                <span className="shrink-0 rounded-full border border-border/70 bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted-foreground">
+                  +{subCount}
+                </span>
+              )}
             </>
           ) : (
-            <span className="truncate text-muted-foreground">No active AI sessions</span>
+            <span className="truncate text-muted-foreground">No active AI agents</span>
           )}
         </div>
         {first && (
@@ -2926,8 +2937,14 @@ const AiSessionsWidget = React.memo(function AiSessionsWidget({
         </CardTitle>
         <CardAction>
           <Badge variant="secondary" className="gap-1.5 font-mono text-[10px] tabular-nums">
-            {activeCount > 0 && <span className="size-1.5 rounded-full bg-thermal-cool animate-pulse" />}
-            {activeCount > 0 ? `${activeCount} active` : sessions.length}
+            {activeCount > 0 && (
+              <span className="size-1.5 rounded-full bg-thermal-cool animate-pulse" />
+            )}
+            {activeCount > 0
+              ? totalSubagents > 0
+                ? `${activeCount} active · +${totalSubagents}`
+                : `${activeCount} active`
+              : "Idle"}
           </Badge>
         </CardAction>
       </CardHeader>
@@ -2936,41 +2953,73 @@ const AiSessionsWidget = React.memo(function AiSessionsWidget({
         {sessions.length === 0 ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-1.5 text-center text-muted-foreground">
             <BotIcon className="size-4 opacity-50" />
-            <span className="text-xs">No active AI sessions</span>
+            <span className="text-xs">No active AI agents</span>
           </div>
         ) : (
           sessions.map((s) => {
-            const isActive = s.status === "active"
+            const displayTitle = s.title || s.project
+            const subs = s.subagents ?? []
             return (
               <div
                 key={s.id}
-                className="flex shrink-0 items-center justify-between gap-2 rounded-lg border bg-muted/25 px-2 py-1.5"
+                className="flex shrink-0 flex-col gap-1.5 rounded-lg border bg-muted/25 px-2 py-1.5"
               >
-                <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                  <span
-                    className={cn(
-                      "size-1.5 shrink-0 rounded-full",
-                      isActive ? "bg-thermal-cool animate-pulse" : "bg-muted-foreground/45"
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                    <span className="size-1.5 shrink-0 rounded-full bg-thermal-cool animate-pulse" />
+                    <span className="shrink-0 rounded-full border border-border/70 bg-secondary/75 px-1.5 py-0.5 text-[10px] font-medium leading-none text-foreground">
+                      {s.tool}
+                    </span>
+                    <span
+                      title={displayTitle}
+                      className="min-w-0 truncate font-medium text-foreground"
+                    >
+                      {displayTitle}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] text-muted-foreground">
+                    {showCpu && s.cpuPct != null && s.cpuPct > 0 && (
+                      <span>{s.cpuPct.toFixed(1)}%</span>
                     )}
-                  />
-                  <span className="shrink-0 rounded-full border border-border/70 bg-secondary/75 px-1.5 py-0.5 text-[10px] font-medium leading-none text-foreground">
-                    {s.tool}
-                  </span>
-                  <span title={s.project} className="min-w-0 truncate font-medium text-foreground">
-                    {s.project}
-                  </span>
+                    {showRam && s.ramMb != null && s.ramMb > 0 && (
+                      <span>{formatRamMb(Math.round(s.ramMb))}</span>
+                    )}
+                    <span className="w-8 text-right text-foreground/85">
+                      {formatRelativeAge(s.updatedAgoSec)}
+                    </span>
+                  </div>
                 </div>
-                <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] text-muted-foreground">
-                  {showCpu && s.cpuPct != null && s.cpuPct > 0 && (
-                    <span>{s.cpuPct.toFixed(1)}%</span>
-                  )}
-                  {showRam && s.ramMb != null && s.ramMb > 0 && (
-                    <span>{formatRamMb(Math.round(s.ramMb))}</span>
-                  )}
-                  <span className={cn("w-8 text-right", isActive && "text-foreground/85")}>
-                    {formatRelativeAge(s.updatedAgoSec)}
-                  </span>
-                </div>
+
+                {subs.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 border-t border-border/40 pt-1.5 pl-1">
+                    <CornerDownRightIcon className="size-3 shrink-0 text-muted-foreground/70" />
+                    {subs.map((sub) => {
+                      const isRunning = sub.status === "running"
+                      return (
+                        <span
+                          key={sub.id}
+                          title={`${sub.name} (${sub.status})`}
+                          className={cn(
+                            "inline-flex max-w-44 items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] leading-none",
+                            isRunning
+                              ? "border-thermal-cool/35 bg-thermal-cool/10 text-foreground"
+                              : "border-border/60 bg-background/50 text-muted-foreground"
+                          )}
+                        >
+                          <span
+                            className={cn(
+                              "size-1.5 shrink-0 rounded-full",
+                              isRunning
+                                ? "bg-thermal-cool animate-pulse"
+                                : "bg-muted-foreground/50"
+                            )}
+                          />
+                          <span className="truncate">{sub.name}</span>
+                        </span>
+                      )
+                    })}
+                  </div>
+                )}
               </div>
             )
           })

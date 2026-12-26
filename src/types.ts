@@ -125,14 +125,22 @@ export interface ObsState {
   scenes: string[]
 }
 
+export interface AiSubagent {
+  id: string
+  name: string
+  status: "running" | "waiting"
+}
+
 export interface AiSession {
   id: string
   tool: string
+  title?: string
   project: string
   status: "active" | "recent" | string
   updatedAgoSec: number
   cpuPct?: number | null
   ramMb?: number | null
+  subagents?: AiSubagent[]
 }
 
 export type SystemAction =

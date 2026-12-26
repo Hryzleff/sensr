@@ -75,14 +75,22 @@ interface DemoObsState {
   scenes: string[]
 }
 
+interface DemoAiSubagent {
+  id: string
+  name: string
+  status: "running" | "waiting"
+}
+
 interface DemoAiSession {
   id: string
   tool: string
+  title: string
   project: string
-  status: "active" | "recent"
+  status: "active"
   updatedAgoSec: number
   cpuPct: number | null
   ramMb: number | null
+  subagents?: DemoAiSubagent[]
 }
 
 interface DemoSnapshot {
@@ -604,7 +612,6 @@ export function installDemoMode(): void {
     downTotalGb = round1(downTotalGb + downMbps / 8000)
     upTotalGb = round1(upTotalGb + upMbps / 8000)
     const ramUsed = round1(16.4 + c * 0.2)
-    const elapsedSec = Math.floor((ts - startedAt) / 1000)
     const fps = round1(141.0 + Math.sin(tickN * 0.6) * 5.2 + Math.cos(tickN * 1.15) * 1.8)
     const frametimeMs = round1(1000 / fps)
     const min1PctFps = round1(113.0 + Math.sin(tickN * 0.45) * 3.8 + Math.cos(tickN * 0.9) * 1.2)
@@ -752,29 +759,27 @@ export function installDemoMode(): void {
         {
           id: "antigravity-sensr",
           tool: "Antigravity",
-          project: "sensr",
+          title: "Cross-Platform Host & Swipe Physics",
+          project: "Cross-Platform Host & Swipe Physics",
           status: "active",
           updatedAgoSec: (tickN % 6) + 1,
           cpuPct: round1(4.2 + Math.abs(s) * 2.1),
           ramMb: 418,
+          subagents: [
+            { id: "sub-linux", name: "linux-v14", status: "running" },
+            { id: "sub-macos", name: "macos-v14", status: "running" },
+            { id: "sub-verifier", name: "verifier", status: "waiting" },
+          ],
         },
         {
           id: "claude-shader-lab",
           tool: "Claude Code",
-          project: "shader-lab",
+          title: "Fix WebGPU shadow cascade bias",
+          project: "Fix WebGPU shadow cascade bias",
           status: "active",
           updatedAgoSec: 14 + (tickN % 12),
           cpuPct: round1(2.6 + Math.abs(c) * 1.4),
           ramMb: 286,
-        },
-        {
-          id: "codex-audio-dsp",
-          tool: "Codex",
-          project: "audio-dsp",
-          status: "recent",
-          updatedAgoSec: 840 + elapsedSec,
-          cpuPct: null,
-          ramMb: null,
         },
       ],
     }
