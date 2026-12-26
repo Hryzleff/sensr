@@ -1,4 +1,4 @@
-use serde::Serialize;
+use crate::platform::{AudioOutput, AudioSession, AudioState};
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -21,34 +21,6 @@ use windows::Win32::System::Variant::VT_LPWSTR;
 // Undocumented Windows PolicyConfig COM CLSID & IID for switching default audio output
 const CLSID_POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
 const IID_POLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
-
-#[derive(Clone, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AudioSession {
-    pub id: String,
-    pub name: String,
-    pub volume: u8,
-    pub muted: bool,
-}
-
-#[derive(Clone, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AudioOutput {
-    pub id: String,
-    pub name: String,
-    pub active: bool,
-}
-
-#[derive(Clone, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AudioState {
-    pub volume: u8,
-    pub muted: bool,
-    pub mic_muted: bool,
-    pub has_mic: bool,
-    pub sessions: Vec<AudioSession>,
-    pub outputs: Vec<AudioOutput>,
-}
 
 pub enum AudioCmd {
     Set {

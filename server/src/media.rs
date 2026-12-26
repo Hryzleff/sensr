@@ -1,4 +1,4 @@
-use serde::Serialize;
+use crate::platform::{MediaSource, MediaState, MediaThumb};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -9,34 +9,6 @@ use windows::Media::Control::{
 };
 use windows::Storage::Streams::DataReader;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-
-#[derive(Clone, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MediaSource {
-    pub id: String,
-    pub name: String,
-    pub title: String,
-    pub playing: bool,
-}
-
-#[derive(Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MediaState {
-    pub has_session: bool,
-    pub playing: bool,
-    pub title: String,
-    pub artist: String,
-    pub app: String,
-    pub thumb_ver: u64,
-    pub source_id: String,
-    pub sources: Vec<MediaSource>,
-}
-
-#[derive(Clone)]
-pub struct CachedThumb {
-    pub bytes: Vec<u8>,
-    pub content_type: String,
-}
 
 pub enum MediaCmd {
     Toggle(mpsc::SyncSender<MediaState>),
@@ -50,14 +22,14 @@ pub enum MediaCmd {
 
 pub struct MediaHub {
     state: Arc<Mutex<MediaState>>,
-    thumb: Arc<Mutex<Option<CachedThumb>>>,
+    thumb: Arc<Mutex<Option<MediaThumb>>>,
     tx: mpsc::Sender<MediaCmd>,
 }
 
 impl MediaHub {
     pub fn spawn() -> Self {
         let state = Arc::new(Mutex::new(MediaState::default()));
-        let thumb = Arc::new(Mutex::new(None::<CachedThumb>));
+        let thumb = Arc::new(Mutex::new(None::<MediaThumb>));
         let (tx, rx) = mpsc::channel::<MediaCmd>();
         let state_bg = Arc::clone(&state);
         let thumb_bg = Arc::clone(&thumb);
@@ -118,7 +90,7 @@ impl MediaHub {
         self.state.lock().unwrap().clone()
     }
 
-    pub fn thumbnail(&self) -> Option<CachedThumb> {
+    pub fn thumbnail(&self) -> Option<MediaThumb> {
         self.thumb.lock().unwrap().clone()
     }
 
@@ -249,7 +221,7 @@ fn read_media(
     last_track_key: &mut String,
     current_thumb_ver: &mut u64,
     recheck_ticks: &mut u8,
-    thumb_store: &Arc<Mutex<Option<CachedThumb>>>,
+    thumb_store: &Arc<Mutex<Option<MediaThumb>>>,
 ) -> MediaState {
     let Some(mgr) = smtc else {
         return MediaState::default();
@@ -395,7 +367,7 @@ fn read_media(
             reader.ReadBytes(&mut bytes).ok()?;
             let content_type = detect_image_mime(&bytes, &hinted);
             let hash = hash_bytes_js_safe(&bytes);
-            Some((CachedThumb { bytes, content_type }, hash))
+            Some((MediaThumb { bytes, content_type }, hash))
         });
 
         if let Ok(mut slot) = thumb_store.lock() {

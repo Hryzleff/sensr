@@ -1,4 +1,4 @@
-use serde::Serialize;
+use crate::platform::RtssInfo;
 use std::collections::VecDeque;
 use windows::core::w;
 use windows::Win32::Foundation::CloseHandle;
@@ -16,17 +16,6 @@ const MAX_APP_ENTRIES: usize = 256;
 const ACTIVE_WINDOW_MS: u32 = 3000;
 const ROLLING_SAMPLES: usize = 120;
 
-#[derive(Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RtssInfo {
-    pub active: bool,
-    pub app: String,
-    pub fps: f64,
-    pub frametime_ms: f64,
-    pub min1_pct_fps: Option<f64>,
-    pub api: String,
-}
-
 pub struct RtssReader {
     last_pid: u32,
     frametimes_ms: VecDeque<f64>,
@@ -40,7 +29,7 @@ impl RtssReader {
         }
     }
 
-    pub fn poll(&mut self, foreground_app: Option<&str>) -> RtssInfo {
+    pub fn sample(&mut self, foreground_app: Option<&str>) -> RtssInfo {
         let Some(sample) = read_active_entry(foreground_app) else {
             self.last_pid = 0;
             self.frametimes_ms.clear();

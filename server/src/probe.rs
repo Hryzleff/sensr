@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use crate::platform::ProbeReading;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -17,23 +17,6 @@ use windows::Win32::System::JobObjects::{
 include!(concat!(env!("OUT_DIR"), "/embedded_probe.rs"));
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-#[derive(Deserialize)]
-pub struct ProbeSensor {
-    pub id: String,
-    pub name: String,
-    pub hw: String,
-    pub val: f64,
-    #[serde(default)]
-    pub min: Option<f64>,
-    #[serde(default)]
-    pub max: Option<f64>,
-}
-
-#[derive(Deserialize)]
-pub struct ProbeReading {
-    pub sensors: Vec<ProbeSensor>,
-}
 
 struct RunningProbe {
     child: Child,

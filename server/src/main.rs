@@ -1,153 +1,46 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod actions;
 mod ai_sessions;
+mod platform;
+
+#[cfg(target_os = "windows")]
 mod audio;
+#[cfg(target_os = "windows")]
 mod media;
+#[cfg(target_os = "windows")]
 mod probe;
+#[cfg(target_os = "windows")]
 mod rtss;
+#[cfg(target_os = "windows")]
 mod sysinfo;
+#[cfg(target_os = "windows")]
 mod tray;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_dist.rs"));
 
 use actions::{execute_system_action, ObsHub, ObsState};
 use ai_sessions::{AiSession, AiSessionScanner};
-use audio::{AudioHub, AudioState};
-use media::{MediaHub, MediaState};
-use probe::ProbeManager;
-use rtss::{RtssInfo, RtssReader};
+use platform::{
+    detect_lan_ip, get_foreground_app, get_ram_stats, local_ymd_hms_to_unix_ms, now_unix_ms,
+    process_memory_mb, round1, today_ymd_string, trim_working_set, AudioHub, AudioState,
+    DiskVolume, MediaHub, MediaState, ProbeManager, ProcEntry, ProcessMonitor, RamStats, RtssInfo,
+    RtssReader, SpikeEvent, SpikeTracker, VolumeCache,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
-use sysinfo::{
-    get_foreground_app, get_ram_stats, now_unix_ms, DiskVolume, ProcEntry, ProcessMonitor,
-    RamStats, SpikeEvent, SpikeTracker, VolumeCache,
-};
 
 const HOST: &str = "0.0.0.0";
 const DEFAULT_PORT: u16 = 3845;
 const MAX_LIVE_POINTS: usize = 300;
-
-// --- Win32 FFI for process RAM, Working Set trimming & local timestamps ---
-#[repr(C)]
-struct ProcessMemoryCountersEx {
-    cb: u32,
-    page_fault_count: u32,
-    peak_working_set_size: usize,
-    working_set_size: usize,
-    quota_peak_paged_pool_usage: usize,
-    quota_paged_pool_usage: usize,
-    quota_peak_non_paged_pool_usage: usize,
-    quota_non_paged_pool_usage: usize,
-    pagefile_usage: usize,
-    peak_pagefile_usage: usize,
-    private_usage: usize,
-}
-
-#[repr(C)]
-struct SystemTimeWin {
-    year: u16,
-    month: u16,
-    day_of_week: u16,
-    day: u16,
-    hour: u16,
-    minute: u16,
-    second: u16,
-    milliseconds: u16,
-}
-
-#[repr(C)]
-struct FileTimeWin {
-    low: u32,
-    high: u32,
-}
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetCurrentProcess() -> isize;
-    fn K32GetProcessMemoryInfo(
-        process: isize,
-        ppsmem_counters: *mut ProcessMemoryCountersEx,
-        cb: u32,
-    ) -> i32;
-    fn SetProcessWorkingSetSize(process: isize, min_ws: usize, max_ws: usize) -> i32;
-    fn SystemTimeToFileTime(st: *const SystemTimeWin, ft: *mut FileTimeWin) -> i32;
-    fn LocalFileTimeToFileTime(local_ft: *const FileTimeWin, utc_ft: *mut FileTimeWin) -> i32;
-    fn GetLocalTime(st: *mut SystemTimeWin);
-}
-
-fn today_ymd_string() -> String {
-    let mut st = unsafe { std::mem::zeroed::<SystemTimeWin>() };
-    unsafe { GetLocalTime(&mut st) };
-    format!("{:04}-{:02}-{:02}", st.year, st.month, st.day)
-}
-
-fn trim_working_set() {
-    unsafe {
-        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
-    }
-}
-
-fn process_memory_mb() -> (f64, f64) {
-    unsafe {
-        let mut pmc = std::mem::zeroed::<ProcessMemoryCountersEx>();
-        pmc.cb = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
-        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
-            let ws = round1(pmc.working_set_size as f64 / (1024.0 * 1024.0));
-            let priv_mb = round1(pmc.private_usage as f64 / (1024.0 * 1024.0));
-            return (ws, priv_mb);
-        }
-    }
-    (0.0, 0.0)
-}
-
-fn local_ymd_hms_to_unix_ms(
-    year: u16,
-    month: u16,
-    day: u16,
-    hour: u16,
-    min: u16,
-    sec: u16,
-) -> Option<i64> {
-    let st = SystemTimeWin {
-        year,
-        month,
-        day_of_week: 0,
-        day,
-        hour,
-        minute: min,
-        second: sec,
-        milliseconds: 0,
-    };
-    let mut local_ft = FileTimeWin { low: 0, high: 0 };
-    let mut utc_ft = FileTimeWin { low: 0, high: 0 };
-    unsafe {
-        if SystemTimeToFileTime(&st, &mut local_ft) == 0 {
-            return None;
-        }
-        if LocalFileTimeToFileTime(&local_ft, &mut utc_ft) == 0 {
-            return None;
-        }
-    }
-    let ticks = ((utc_ft.high as u64) << 32) | (utc_ft.low as u64);
-    const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
-    if ticks < EPOCH_DIFF_100NS {
-        return None;
-    }
-    Some(((ticks - EPOCH_DIFF_100NS) / 10_000) as i64)
-}
-
-fn round1(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
-}
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
@@ -334,142 +227,6 @@ struct HealthResponse {
     port: u16,
 }
 
-fn detect_lan_ip() -> String {
-    use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
-    use windows::Win32::NetworkManagement::IpHelper::{
-        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
-    };
-    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
-
-    // Physical LAN types: Ethernet (6) and Wi-Fi (71); excludes VPN tunnels (53 / 131)
-    const IF_TYPE_ETHERNET: u32 = 6;
-    const IF_TYPE_WIFI: u32 = 71;
-
-    let mut best: Option<(u8, String)> = None;
-    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    let mut buf_len: u32 = 16 * 1024;
-    let mut buf = vec![0u8; buf_len as usize];
-
-    let mut rc = unsafe {
-        GetAdaptersAddresses(
-            AF_INET.0 as u32,
-            flags,
-            None,
-            Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
-            &mut buf_len,
-        )
-    };
-    if rc == ERROR_BUFFER_OVERFLOW.0 {
-        buf.resize(buf_len as usize, 0);
-        rc = unsafe {
-            GetAdaptersAddresses(
-                AF_INET.0 as u32,
-                flags,
-                None,
-                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
-                &mut buf_len,
-            )
-        };
-    }
-
-    if rc == 0 {
-        let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
-        while !cur.is_null() {
-            let ad = unsafe { &*cur };
-            cur = ad.Next;
-
-            if ad.OperStatus != IfOperStatusUp {
-                continue;
-            }
-            if ad.IfType != IF_TYPE_ETHERNET && ad.IfType != IF_TYPE_WIFI {
-                continue;
-            }
-
-            let name = unsafe {
-                let f = ad.FriendlyName.to_string().unwrap_or_default();
-                let d = ad.Description.to_string().unwrap_or_default();
-                format!("{f} {d}").to_ascii_lowercase()
-            };
-            let is_virtual = [
-                "vpn",
-                "amnezia",
-                "wireguard",
-                "wintun",
-                "tailscale",
-                "zerotier",
-                "hyper-v",
-                "vethernet",
-                "vmware",
-                "virtualbox",
-                "vbox",
-                "bluetooth",
-                "wsl",
-                "docker",
-                "tap-",
-                "tun",
-                "loopback",
-                "radmin",
-                "hamachi",
-                "nordlynx",
-                "proton",
-            ]
-            .iter()
-            .any(|k| name.contains(k));
-            if is_virtual {
-                continue;
-            }
-
-            let mut ua = ad.FirstUnicastAddress;
-            while !ua.is_null() {
-                let u = unsafe { &*ua };
-                ua = u.Next;
-                if u.Address.lpSockaddr.is_null() {
-                    continue;
-                }
-                let sa = unsafe { &*(u.Address.lpSockaddr as *const SOCKADDR_IN) };
-                let octets = unsafe { sa.sin_addr.S_un.S_un_b };
-                let (a, b, c, d) = (octets.s_b1, octets.s_b2, octets.s_b3, octets.s_b4);
-                // Skip loopback (127.x) and link-local APIPA (169.254.x)
-                if a == 127 || (a == 169 && b == 254) {
-                    continue;
-                }
-                let ip = format!("{a}.{b}.{c}.{d}");
-                // Prefer standard home LAN ranges (192.168.x > 172.16-31.x > 10.x > other)
-                let score = if a == 192 && b == 168 {
-                    3
-                } else if a == 172 && (16..=31).contains(&b) {
-                    2
-                } else if a == 10 {
-                    1
-                } else {
-                    0
-                };
-                if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
-                    best = Some((score, ip));
-                }
-            }
-        }
-    }
-
-    if let Some((_, ip)) = best {
-        return ip;
-    }
-
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("1.1.1.1:80").is_ok() {
-            if let Ok(addr) = sock.local_addr() {
-                let ip = addr.ip();
-                if !ip.is_loopback() && !ip.is_unspecified() {
-                    return ip.to_string();
-                }
-            }
-        }
-    }
-    "127.0.0.1".to_string()
-}
-
 pub fn current_lan_url(port: u16) -> String {
     format!("http://{}:{port}", detect_lan_ip())
 }
@@ -516,7 +273,10 @@ fn is_plain_core_clock(name: &str) -> bool {
 }
 
 fn is_cpu_id(id_lower: &str) -> bool {
-    id_lower.contains("/amdcpu/") || id_lower.contains("/intelcpu/")
+    id_lower.contains("/amdcpu/")
+        || id_lower.contains("/intelcpu/")
+        || id_lower.contains("/applecpu/")
+        || id_lower.contains("/linuxcpu/")
 }
 
 fn find_cpu_temp(sensors: &[FlatSensor]) -> Option<&FlatSensor> {
@@ -745,6 +505,10 @@ fn build_snapshot(
                 || h.contains("arc ")
                 || h.contains("geforce")
                 || h.contains("quadro")
+                || h.contains("apple")
+                || h.contains("radeon")
+                || h.contains("intel")
+                || h.contains("iris")
         })
         .or_else(|| gpu_temps.last().copied())
         .or_else(|| {
@@ -753,7 +517,26 @@ fn build_snapshot(
                 .find(|s| s.id_lower.contains("/gpu-") && s.id_lower.contains("/temperature/"))
         });
 
-    let gpu_prefix = gpu_core.and_then(|g| g.id_lower.split("/temperature/").next());
+    let gpu_prefix = gpu_core
+        .and_then(|g| g.id_lower.split("/temperature/").next())
+        .or_else(|| {
+            sensors.iter().find_map(|s| {
+                if s.id_lower.contains("/gpu-") {
+                    s.id_lower
+                        .split("/load/")
+                        .next()
+                        .filter(|p| p.len() < s.id_lower.len())
+                        .or_else(|| {
+                            s.id_lower
+                                .split("/power/")
+                                .next()
+                                .filter(|p| p.len() < s.id_lower.len())
+                        })
+                } else {
+                    None
+                }
+            })
+        });
 
     let gpu_hotspot = gpu_prefix.and_then(|pfx| {
         sensors.iter().find(|s| {
@@ -834,8 +617,8 @@ fn build_snapshot(
     let memory: Vec<TempItem> = sensors
         .iter()
         .filter(|s| {
-            s.id_lower.contains("/memory/dimm/")
-                && s.id_lower.ends_with("/temperature/0")
+            (s.id_lower.contains("/memory/dimm/") || s.id_lower.contains("/memory/"))
+                && s.id_lower.contains("/temperature/")
                 && s.value.is_some()
         })
         .map(|s| TempItem {
@@ -845,14 +628,23 @@ fn build_snapshot(
         })
         .collect();
 
+    let mut seen_drive_prefixes: HashSet<String> = HashSet::new();
     let drives: Vec<TempItem> = sensors
         .iter()
         .filter(|s| {
             (s.id_lower.contains("/nvme/")
                 || s.id_lower.contains("/ssd/")
                 || s.id_lower.contains("/hdd/"))
-                && s.id_lower.ends_with("/temperature/0")
+                && s.id_lower.contains("/temperature/")
                 && s.value.is_some()
+        })
+        .filter(|s| {
+            let pfx = s
+                .id_lower
+                .split("/temperature/")
+                .next()
+                .unwrap_or(&s.id_lower);
+            seen_drive_prefixes.insert(pfx.to_string())
         })
         .map(|s| TempItem {
             id: s.id.clone(),
@@ -958,6 +750,7 @@ fn build_snapshot(
                 .filter(|h| !h.is_empty())
                 .unwrap_or_else(|| "CPU".to_string()),
             gpu: gpu_core
+                .or_else(|| sensors.iter().find(|s| s.id_lower.contains("/gpu-")))
                 .map(|s| s.hardware.clone())
                 .filter(|h| !h.is_empty())
                 .unwrap_or_else(|| "GPU".to_string()),
@@ -1393,7 +1186,7 @@ fn collect_full_snapshot(state: &AppState) -> Result<Snapshot, String> {
         let mut pm = state.proc_mon.lock().unwrap();
         let stale = pm.1.at.map(|t| t.elapsed().as_secs() >= 2).unwrap_or(true);
         if stale {
-            let list = pm.0.sample_top(25);
+            let list = pm.0.sample(25);
             pm.1.at = Some(Instant::now());
             pm.1.list = list;
         }
@@ -1408,7 +1201,7 @@ fn collect_full_snapshot(state: &AppState) -> Result<Snapshot, String> {
         .rtss
         .lock()
         .unwrap()
-        .poll(foreground_app.as_deref());
+        .sample(foreground_app.as_deref());
     let obs = state.obs_hub.snapshot();
     let ai_sessions = state.ai_sessions.lock().unwrap().get(&top_procs);
 
@@ -2050,7 +1843,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     if !state.elevated {
                         let _ = thread::Builder::new().name("elevate".into()).spawn(|| {
                             thread::sleep(Duration::from_millis(120));
-                            tray::trigger_elevated_relaunch(false);
+                            platform::trigger_elevated_relaunch(false);
                         });
                     }
                     write_response(
@@ -2109,7 +1902,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     sse_clients: guard.clients,
                     probe_ok: guard.last_error.is_none() && guard.last_snapshot.is_some(),
                     elevated: state.elevated,
-                    pawnio_installed: tray::is_pawnio_installed(),
+                    pawnio_installed: platform::is_pawnio_installed(),
                     last_error: guard.last_error.clone(),
                     lan_url: current_lan_url(state.port),
                     port: state.port,
@@ -2242,24 +2035,40 @@ fn resolve_data_dir(exe_dir: &Path) -> PathBuf {
             return dir;
         }
     }
-    let dir = env::var("APPDATA")
-        .map(|a| PathBuf::from(a).join("Sensr"))
-        .unwrap_or_else(|_| exe_dir.to_path_buf());
-    let _ = fs::create_dir_all(&dir);
-
-    // One-time seamless migration if layout/spikes exist next to the executable
-    for file in ["panel-layout.json", "spikes.json"] {
-        let dst = dir.join(file);
-        let src = exe_dir.join(file);
-        if !dst.exists() && src.exists() {
-            let _ = fs::copy(&src, &dst);
-        }
-    }
-    dir
+    platform::default_data_dir(exe_dir)
 }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("sensr {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if args.iter().any(|a| a == "--install-autostart") {
+        match platform::manage_autostart(true) {
+            Ok(()) => {
+                println!("Sensr autostart installed.");
+                return;
+            }
+            Err(e) => {
+                eprintln!("Failed to install autostart: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.iter().any(|a| a == "--uninstall-autostart") {
+        match platform::manage_autostart(false) {
+            Ok(()) => {
+                println!("Sensr autostart removed.");
+                return;
+            }
+            Err(e) => {
+                eprintln!("Failed to remove autostart: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let elevating = args.iter().any(|a| a == "--elevating");
     let open_on_start = !args.iter().any(|a| a == "--silent" || a == "--no-open");
 
@@ -2268,7 +2077,7 @@ fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_PORT);
 
-    let Some(_instance_mutex) = tray::ensure_single_instance(port, elevating) else {
+    let Some(_instance_guard) = platform::ensure_single_instance(port, elevating) else {
         return;
     };
 
@@ -2313,11 +2122,11 @@ fn main() {
         }
     }
     let Some(listener) = listener else {
-        tray::open_url(&format!("http://127.0.0.1:{port}"));
+        platform::open_url(&format!("http://127.0.0.1:{port}"));
         return;
     };
 
-    let elevated = tray::is_elevated();
+    let elevated = platform::is_elevated();
     let state = Arc::new_cyclic(|weak| {
         let obs_weak = weak.clone();
         AppState {
@@ -2385,5 +2194,5 @@ fn main() {
             }
         });
 
-    tray::run_tray_loop(port, current_lan_url, open_on_start);
+    platform::run_main_loop(port, current_lan_url, open_on_start);
 }

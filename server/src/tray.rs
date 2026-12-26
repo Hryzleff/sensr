@@ -269,7 +269,7 @@ fn delete_reg_autostart() {
     }
 }
 
-fn set_autostart(enable: bool) {
+pub fn set_autostart(enable: bool) {
     if !enable {
         delete_reg_autostart();
         let _ = Command::new("schtasks.exe")

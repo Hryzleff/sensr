@@ -1,4 +1,4 @@
-use crate::sysinfo::ProcEntry;
+use crate::platform::ProcEntry;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::env;
@@ -142,7 +142,7 @@ fn extract_json_str_field(text: &str, key: &str) -> Option<String> {
 
 fn find_process_stats(top_processes: &[ProcEntry], exe_names: &[&str]) -> Option<(f64, f64)> {
     let mut cpu = 0.0;
-    let mut ram = 0u64;
+    let mut ram = 0.0;
     let mut found = false;
     for p in top_processes {
         if exe_names.iter().any(|n| p.name.eq_ignore_ascii_case(n)) {
@@ -152,7 +152,7 @@ fn find_process_stats(top_processes: &[ProcEntry], exe_names: &[&str]) -> Option
         }
     }
     if found {
-        Some(((cpu * 10.0).round() / 10.0, ram as f64))
+        Some(((cpu * 10.0).round() / 10.0, (ram * 10.0).round() / 10.0))
     } else {
         None
     }
@@ -178,13 +178,17 @@ fn scan_antigravity(user_profile: &Path, now: SystemTime, out: &mut Vec<AiSessio
         }
 
         let mut newest = mtime_of(&path);
-        for rel in [
-            ".system_generated\\logs\\transcript.jsonl",
-            "task.md",
-            "implementation_plan.md",
-            "walkthrough.md",
+        let transcript_path = path
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        for candidate in [
+            transcript_path,
+            path.join("task.md"),
+            path.join("implementation_plan.md"),
+            path.join("walkthrough.md"),
         ] {
-            if let Some(mt) = mtime_of(&path.join(rel)) {
+            if let Some(mt) = mtime_of(&candidate) {
                 if newest.map(|n| mt > n).unwrap_or(true) {
                     newest = Some(mt);
                 }
@@ -231,8 +235,11 @@ fn extract_antigravity_project(dir: &Path, dir_name: &str) -> String {
             }
         }
     }
-    if let Some(prefix) = read_prefix(&dir.join(".system_generated\\logs\\transcript.jsonl"), 4096)
-    {
+    let transcript_path = dir
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    if let Some(prefix) = read_prefix(&transcript_path, 4096) {
         if let Some(pos) = prefix.find("Repo: ") {
             let tail = &prefix[pos + 6..];
             let end = tail
@@ -436,12 +443,19 @@ fn scan_codex(user_profile: &Path, now: SystemTime, out: &mut Vec<AiSession>) {
 }
 
 fn scan_opencode(
-    user_profile: &Path,
+    home: &Path,
     appdata: Option<&Path>,
     now: SystemTime,
     out: &mut Vec<AiSession>,
 ) {
-    let mut dirs = vec![user_profile.join(".local").join("share").join("opencode")];
+    let mut dirs = Vec::new();
+    if let Ok(xdg) = env::var("XDG_DATA_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            dirs.push(PathBuf::from(trimmed).join("opencode"));
+        }
+    }
+    dirs.push(home.join(".local").join("share").join("opencode"));
     if let Some(ap) = appdata {
         dirs.push(ap.join("opencode"));
     }
@@ -513,18 +527,52 @@ fn parse_cursor_workspace_project(ws_dir: &Path) -> Option<String> {
     }
 }
 
+fn cursor_storage_dirs(home: Option<&Path>, appdata: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(ap) = appdata {
+        dirs.push(ap.join("Cursor").join("User").join("workspaceStorage"));
+    }
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            dirs.push(
+                PathBuf::from(trimmed)
+                    .join("Cursor")
+                    .join("User")
+                    .join("workspaceStorage"),
+            );
+        }
+    }
+    if let Some(h) = home {
+        dirs.push(
+            h.join(".config")
+                .join("Cursor")
+                .join("User")
+                .join("workspaceStorage"),
+        );
+        dirs.push(
+            h.join("Library")
+                .join("Application Support")
+                .join("Cursor")
+                .join("User")
+                .join("workspaceStorage"),
+        );
+    }
+    dirs
+}
+
 fn scan_cursor(
+    home: Option<&Path>,
     appdata: Option<&Path>,
     top_processes: &[ProcEntry],
     now: SystemTime,
     out: &mut Vec<AiSession>,
 ) {
-    let cursor_proc = find_process_stats(top_processes, &["Cursor.exe"]);
+    let cursor_proc = find_process_stats(top_processes, &["Cursor.exe", "cursor", "Cursor"]);
     let mut best_ws: Option<(String, String, u64)> = None; // (dir_name, project, age)
     let mut added_any = false;
 
-    if let Some(ap) = appdata {
-        let storage = ap.join("Cursor").join("User").join("workspaceStorage");
+    for storage in cursor_storage_dirs(home, appdata) {
         if let Ok(entries) = fs::read_dir(&storage) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -588,17 +636,20 @@ fn scan_cursor(
 
 fn scan_all_sessions(top_processes: &[ProcEntry]) -> Vec<AiSession> {
     let now = SystemTime::now();
-    let user_profile = env::var("USERPROFILE").ok().map(PathBuf::from);
+    let home = env::var("USERPROFILE")
+        .or_else(|_| env::var("HOME"))
+        .ok()
+        .map(PathBuf::from);
     let appdata = env::var("APPDATA").ok().map(PathBuf::from);
 
     let mut sessions = Vec::new();
-    if let Some(ref up) = user_profile {
-        scan_antigravity(up, now, &mut sessions);
-        scan_claude(up, now, &mut sessions);
-        scan_codex(up, now, &mut sessions);
-        scan_opencode(up, appdata.as_deref(), now, &mut sessions);
+    if let Some(ref h) = home {
+        scan_antigravity(h, now, &mut sessions);
+        scan_claude(h, now, &mut sessions);
+        scan_codex(h, now, &mut sessions);
+        scan_opencode(h, appdata.as_deref(), now, &mut sessions);
     }
-    scan_cursor(appdata.as_deref(), top_processes, now, &mut sessions);
+    scan_cursor(home.as_deref(), appdata.as_deref(), top_processes, now, &mut sessions);
 
     // Sort active first, then newest, then deterministic id
     sessions.sort_by(|a, b| {
@@ -612,11 +663,11 @@ fn scan_all_sessions(top_processes: &[ProcEntry]) -> Vec<AiSession> {
 
     // Attach live process CPU/RAM to the primary (most recent) session of each running tool
     let tool_procs: [(&str, &[&str]); 5] = [
-        ("Antigravity", &["Antigravity.exe"]),
-        ("Claude Code", &["claude.exe"]),
-        ("Codex", &["codex.exe"]),
-        ("OpenCode", &["opencode.exe"]),
-        ("Cursor", &["Cursor.exe"]),
+        ("Antigravity", &["Antigravity.exe", "antigravity", "Antigravity"]),
+        ("Claude Code", &["claude.exe", "claude"]),
+        ("Codex", &["codex.exe", "codex"]),
+        ("OpenCode", &["opencode.exe", "opencode"]),
+        ("Cursor", &["Cursor.exe", "cursor", "Cursor"]),
     ];
     for (tool_name, exes) in tool_procs {
         if let Some((cpu, ram)) = find_process_stats(top_processes, exes) {

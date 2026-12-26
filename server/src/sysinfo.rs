@@ -1,8 +1,6 @@
-use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
-use std::fs;
-use std::path::PathBuf;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use crate::platform::{round1, DiskVolume, ProcEntry, RamStats};
+use std::collections::HashMap;
+use std::time::Instant;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, FILETIME};
 use windows::Win32::Storage::FileSystem::{
@@ -20,49 +18,6 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RamStats {
-    pub used_gb: f64,
-    pub total_gb: f64,
-    pub used_pct: f64,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DiskVolume {
-    pub letter: String,
-    pub total_gb: f64,
-    pub used_gb: f64,
-    pub free_gb: f64,
-    pub used_pct: f64,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProcEntry {
-    pub name: String,
-    pub cpu_pct: f64,
-    pub ram_mb: u64,
-    pub count: usize,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SpikeEvent {
-    pub ts: i64,
-    pub peak_temp: f64,
-    pub power_w: Option<f64>,
-    pub cpu_load: Option<f64>,
-    pub top_process: String,
-    pub top_process_cpu: f64,
-    pub duration_sec: u32,
-}
-
-fn round1(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
-}
 
 fn ft_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
@@ -183,7 +138,7 @@ impl ProcessMonitor {
         }
     }
 
-    pub fn sample_top(&mut self, limit: usize) -> Vec<ProcEntry> {
+    pub fn sample(&mut self, limit: usize) -> Vec<ProcEntry> {
         let now = Instant::now();
         let dt_100ns = now.duration_since(self.prev_instant).as_secs_f64() * 10_000_000.0;
         let valid_dt = dt_100ns >= 1_000_000.0; // >= 100ms
@@ -265,127 +220,19 @@ impl ProcessMonitor {
             .map(|(name, (cpu, ram, count))| ProcEntry {
                 name,
                 cpu_pct: round1(cpu),
-                ram_mb: ram,
-                count,
+                ram_mb: ram as f64,
+                count: count as u32,
             })
             .collect();
 
         list.sort_by(|a, b| {
             b.cpu_pct
                 .total_cmp(&a.cpu_pct)
-                .then_with(|| b.ram_mb.cmp(&a.ram_mb))
+                .then_with(|| b.ram_mb.total_cmp(&a.ram_mb))
         });
         list.truncate(limit);
         list
     }
-}
-
-pub struct SpikeTracker {
-    path: PathBuf,
-    history: VecDeque<SpikeEvent>,
-    active: Option<(SpikeEvent, Instant)>,
-}
-
-impl SpikeTracker {
-    pub fn load(path: PathBuf) -> Self {
-        let mut history = VecDeque::new();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(items) = serde_json::from_str::<Vec<SpikeEvent>>(&raw) {
-                for it in items.into_iter().take(30) {
-                    history.push_back(it);
-                }
-            }
-        }
-        Self {
-            path,
-            history,
-            active: None,
-        }
-    }
-
-    pub fn update(
-        &mut self,
-        ts: i64,
-        cpu_temp: Option<f64>,
-        power_w: Option<f64>,
-        cpu_load: Option<f64>,
-        top_procs: &[ProcEntry],
-    ) {
-        let Some(temp) = cpu_temp else { return };
-        let top = top_procs.first();
-        let proc_name = top
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "System".to_string());
-        let proc_cpu = top.map(|p| p.cpu_pct).unwrap_or(0.0);
-
-        if temp >= 70.0 {
-            match &mut self.active {
-                Some((ep, started)) => {
-                    ep.duration_sec = started.elapsed().as_secs().max(1) as u32;
-                    if temp > ep.peak_temp {
-                        ep.ts = ts;
-                        ep.peak_temp = round1(temp);
-                        ep.power_w = power_w;
-                        ep.cpu_load = cpu_load;
-                        if proc_cpu > 0.5 {
-                            ep.top_process = proc_name;
-                            ep.top_process_cpu = proc_cpu;
-                        }
-                    }
-                }
-                None => {
-                    self.active = Some((
-                        SpikeEvent {
-                            ts,
-                            peak_temp: round1(temp),
-                            power_w,
-                            cpu_load,
-                            top_process: proc_name,
-                            top_process_cpu: proc_cpu,
-                            duration_sec: 1,
-                        },
-                        Instant::now(),
-                    ));
-                }
-            }
-        } else if temp < 65.0 {
-            if let Some((mut ep, started)) = self.active.take() {
-                ep.duration_sec = started.elapsed().as_secs().max(1) as u32;
-                self.history.push_front(ep);
-                while self.history.len() > 30 {
-                    self.history.pop_back();
-                }
-                let _ = self.persist();
-            }
-        }
-    }
-
-    pub fn recent(&self, limit: usize) -> Vec<SpikeEvent> {
-        let mut out = Vec::with_capacity(limit);
-        if let Some((ep, _)) = &self.active {
-            out.push(ep.clone());
-        }
-        for h in self.history.iter() {
-            if out.len() >= limit {
-                break;
-            }
-            out.push(h.clone());
-        }
-        out
-    }
-
-    fn persist(&self) -> std::io::Result<()> {
-        let vec: Vec<&SpikeEvent> = self.history.iter().collect();
-        let json = serde_json::to_string_pretty(&vec).unwrap_or_else(|_| "[]".to_string());
-        fs::write(&self.path, json)
-    }
-}
-
-pub fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 pub fn process_exe_basename(pid: u32) -> Option<String> {

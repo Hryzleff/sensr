@@ -20,6 +20,7 @@ fn collect_files(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
     }
 }
 
+#[cfg(windows)]
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in bytes {
@@ -32,22 +33,12 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let dist_dir = manifest_dir.join("..").join("dist");
-    let probe_bin = manifest_dir
-        .join("..")
-        .join("probe")
-        .join("publish")
-        .join("sensr-probe.exe");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let is_windows_target = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
 
     println!("cargo:rerun-if-changed={}", dist_dir.display());
-    println!("cargo:rerun-if-changed={}", probe_bin.display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        manifest_dir.join("assets").join("sensr.ico").display()
-    );
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-
-    // 1. Embed dist/ static assets
+    // 1. Embed dist/ static assets (all platforms)
     let mut files = Vec::new();
     if dist_dir.is_dir() {
         collect_files(&dist_dir, &dist_dir, &mut files);
@@ -65,7 +56,24 @@ fn main() {
     code.push_str("];\n");
     fs::write(out_dir.join("embedded_dist.rs"), code).expect("write embedded_dist.rs");
 
-    // 2. Embed headless sensr-probe.exe with content hash tag
+    // 2. Embed headless sensr-probe.exe & Windows icon/version metadata (Windows only)
+    if is_windows_target {
+        embed_windows_extras(&manifest_dir, &out_dir);
+    }
+}
+
+#[cfg(windows)]
+fn embed_windows_extras(manifest_dir: &Path, out_dir: &Path) {
+    let probe_bin = manifest_dir
+        .join("..")
+        .join("probe")
+        .join("publish")
+        .join("sensr-probe.exe");
+    let ico = manifest_dir.join("assets").join("sensr.ico");
+
+    println!("cargo:rerun-if-changed={}", probe_bin.display());
+    println!("cargo:rerun-if-changed={}", ico.display());
+
     let probe_code = if probe_bin.is_file() {
         let bytes = fs::read(&probe_bin).expect("read sensr-probe.exe");
         let tag = format!("{:012x}", fnv1a_64(&bytes) & 0xffff_ffff_ffff);
@@ -81,20 +89,19 @@ fn main() {
     };
     fs::write(out_dir.join("embedded_probe.rs"), probe_code).expect("write embedded_probe.rs");
 
-    // 3. Embed Windows application icon & version metadata
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        let ico = manifest_dir.join("assets").join("sensr.ico");
-        if ico.exists() {
-            let mut res = winresource::WindowsResource::new();
-            res.set_icon(&ico.to_string_lossy());
-            res.set("ProductName", "Sensr");
-            res.set(
-                "FileDescription",
-                "Sensr - Standalone Hardware Monitor & Desk Companion",
-            );
-            res.set("InternalName", "sensr");
-            res.set("OriginalFilename", "sensr.exe");
-            let _ = res.compile();
-        }
+    if ico.exists() {
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon(&ico.to_string_lossy());
+        res.set("ProductName", "Sensr");
+        res.set(
+            "FileDescription",
+            "Sensr - Standalone Hardware Monitor & Desk Companion",
+        );
+        res.set("InternalName", "sensr");
+        res.set("OriginalFilename", "sensr.exe");
+        let _ = res.compile();
     }
 }
+
+#[cfg(not(windows))]
+fn embed_windows_extras(_manifest_dir: &Path, _out_dir: &Path) {}

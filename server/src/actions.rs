@@ -7,16 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::System::Shutdown::LockWorkStation;
-use windows::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, HWND_BROADCAST, SC_MONITORPOWER, WM_SYSCOMMAND,
-};
-
-#[link(name = "powrprof")]
-unsafe extern "system" {
-    fn SetSuspendState(hibernate: u8, force: u8, wakeup_events_disabled: u8) -> u8;
-}
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 // OBS WebSocket v5 event subscriptions: General (1) | Scenes (4) | Outputs (64) = 69
@@ -126,37 +116,8 @@ pub fn execute_system_action(
     obs: &ObsHub,
 ) -> Result<Option<ObsState>, String> {
     match action {
-        "lock" => {
-            unsafe { LockWorkStation() }.map_err(|e| format!("lock failed: {e}"))?;
-            Ok(None)
-        }
-        "monitor_off" => {
-            let _ = thread::Builder::new()
-                .name("mon-off".into())
-                .stack_size(64 * 1024)
-                .spawn(|| {
-                    thread::sleep(Duration::from_millis(150));
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND_BROADCAST),
-                            WM_SYSCOMMAND,
-                            WPARAM(SC_MONITORPOWER as usize),
-                            LPARAM(2),
-                        );
-                    }
-                });
-            Ok(None)
-        }
-        "sleep" => {
-            let _ = thread::Builder::new()
-                .name("sys-sleep".into())
-                .stack_size(64 * 1024)
-                .spawn(|| {
-                    thread::sleep(Duration::from_millis(150));
-                    unsafe {
-                        let _ = SetSuspendState(0, 0, 0);
-                    }
-                });
+        "lock" | "monitor_off" | "sleep" => {
+            crate::platform::system_power_action(action)?;
             Ok(None)
         }
         "obs_record" | "obs_stream" | "obs_replay" | "obs_save_replay" | "obs_scene" => {
