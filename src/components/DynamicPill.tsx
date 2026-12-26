@@ -41,6 +41,11 @@ interface DynamicPillProps {
   onExitEdit?: () => void
   onOpenCatalog?: () => void
   onResetLayout?: () => void
+  pages?: Array<{ id: string; name: string }>
+  activePageId?: string
+  onSelectPage?: (id: string) => void
+  onAddPage?: () => void
+  canAddPage?: boolean
   // Full mode controls
   paused?: boolean
   onTogglePause?: () => void
@@ -68,6 +73,11 @@ export function DynamicPill({
   onExitEdit,
   onOpenCatalog,
   onResetLayout,
+  pages,
+  activePageId,
+  onSelectPage,
+  onAddPage,
+  canAddPage = false,
   paused = false,
   onTogglePause,
   showRefresh = false,
@@ -275,7 +285,7 @@ export function DynamicPill({
           pillDragYRef.current = null
         }}
         className={cn(
-          "fixed top-0 left-1/2 z-50 max-w-[calc(100vw-1.5rem)] -translate-x-1/2 pt-2.5 select-none",
+          "fixed top-0 left-1/2 z-50 max-w-[calc(100vw-1rem)] -translate-x-1/2 safe-area-top select-none",
           "transition-[transform,translate,scale,opacity] duration-[320ms] ease-[cubic-bezier(0.16,1,0.3,1)] will-change-[translate,transform,opacity]",
           visible
             ? "pointer-events-auto translate-y-0 scale-100 opacity-100"
@@ -284,7 +294,7 @@ export function DynamicPill({
       >
         <div
           className={cn(
-            "flex items-center gap-1.5 rounded-full border bg-card/95 px-2.5 py-1.5 text-xs shadow-xl backdrop-blur-md",
+            "flex max-w-full items-center gap-1.5 overflow-x-auto rounded-full border bg-card/95 px-2.5 py-1.5 text-xs shadow-xl backdrop-blur-md no-scrollbar",
             hasAlert || isOffline
               ? "border-thermal-hot/60"
               : editMode
@@ -294,11 +304,46 @@ export function DynamicPill({
         >
         {mode === "panel" && editMode ? (
           <>
-            <span className="flex items-center gap-1.5 px-1.5 font-medium text-chart-3">
+            <span className="hidden shrink-0 items-center gap-1.5 px-1.5 font-medium text-chart-3 sm:flex">
               <span className="size-1.5 rounded-full bg-chart-3" />
               Editing
             </span>
-            <span className="h-4 w-px bg-border" />
+            {pages && pages.length > 0 && (
+              <>
+                <span className="hidden h-4 w-px shrink-0 bg-border sm:block" />
+                <div className="flex shrink-0 items-center gap-0.5 rounded-full bg-muted/60 p-0.5">
+                  {pages.map((p) => {
+                    const active = p.id === activePageId
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => onSelectPage?.(p.id)}
+                        className={cn(
+                          "max-w-20 truncate rounded-full px-2 py-0.5 text-[11px] transition-colors",
+                          active
+                            ? "bg-background font-semibold text-foreground shadow-xs"
+                            : "text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        {p.name}
+                      </button>
+                    )
+                  })}
+                  {canAddPage && onAddPage && (
+                    <button
+                      type="button"
+                      onClick={onAddPage}
+                      className="inline-flex shrink-0 items-center gap-0.5 rounded-full px-2 py-0.5 text-[11px] font-medium text-chart-3 transition-colors hover:bg-background/70"
+                    >
+                      <PlusIcon className="size-3" />
+                      Page
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+            <span className="h-4 w-px shrink-0 bg-border" />
             <Button
               variant="secondary"
               size="sm"
@@ -380,6 +425,34 @@ export function DynamicPill({
             {/* Mode-specific primary actions */}
             {mode === "panel" ? (
               <>
+                {pages && pages.length > 1 && (
+                  <>
+                    <div className="flex shrink-0 items-center gap-0.5 rounded-full bg-muted/60 p-0.5">
+                      {pages.map((p) => {
+                        const active = p.id === activePageId
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => {
+                              bumpAutoHide()
+                              onSelectPage?.(p.id)
+                            }}
+                            className={cn(
+                              "max-w-18 truncate rounded-full px-2 py-0.5 text-[11px] transition-colors",
+                              active
+                                ? "bg-background font-semibold text-foreground shadow-xs"
+                                : "text-muted-foreground hover:text-foreground"
+                            )}
+                          >
+                            {p.name}
+                          </button>
+                        )
+                      })}
+                    </div>
+                    <span className="h-4 w-px shrink-0 bg-border" />
+                  </>
+                )}
                 <Button
                   variant="ghost"
                   size="sm"

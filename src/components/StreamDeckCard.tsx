@@ -17,20 +17,23 @@ import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { deckStore } from "@/lib/deckStore"
 import { useBoxSize } from "@/lib/useBoxSize"
+import type { AudioPatch, MediaAction } from "@/types"
+
+const EMPTY_SOURCES: NonNullable<import("@/types").MediaState["sources"]> = []
 
 interface StreamDeckCardProps {
   compact?: boolean
   colSpan?: number
   rowSpan?: number
   className?: string
-  onMediaAction: (action: "toggle" | "next" | "prev") => void
-  onAudioChange: (patch: { volume?: number; mute?: boolean; micMute?: boolean }) => void
+  onMediaAction: (action: MediaAction, sourceId?: string) => void
+  onAudioChange: (patch: AudioPatch) => void
 }
 
 /**
  * Shared 120fps GPU-composited spring fader hook (supports both vertical and horizontal axes)
  */
-function useGpuSpringFader({
+export function useGpuSpringFader({
   axis,
   value,
   muted,
@@ -305,15 +308,19 @@ const VerticalVolumeFader = React.memo(function VerticalVolumeFader({
   )
 })
 
-const HorizontalVolumePill = React.memo(function HorizontalVolumePill({
+export const HorizontalSpringFader = React.memo(function HorizontalSpringFader({
   value,
   muted,
   onChange,
+  ariaLabel = "Volume",
+  leftContent,
   className,
 }: {
   value: number
   muted: boolean
   onChange: (v: number) => void
+  ariaLabel?: string
+  leftContent?: React.ReactNode
   className?: string
 }) {
   const { rootRef, fillRef, lineRef, labelRef, pressing, active, initialRatio, handlers } =
@@ -323,7 +330,7 @@ const HorizontalVolumePill = React.memo(function HorizontalVolumePill({
     <div
       ref={rootRef}
       role="slider"
-      aria-label="Volume"
+      aria-label={ariaLabel}
       aria-orientation="horizontal"
       aria-valuenow={muted ? 0 : value}
       aria-valuemin={0}
@@ -355,15 +362,17 @@ const HorizontalVolumePill = React.memo(function HorizontalVolumePill({
           }}
         />
       </div>
-      <div className="pointer-events-none relative z-10 flex w-full items-center justify-between px-2.5 text-xs tabular-nums">
-        {active ? (
-          <Volume2Icon className="size-3.5 text-foreground" />
+      <div className="pointer-events-none relative z-10 flex w-full min-w-0 items-center justify-between gap-2 px-2.5 text-xs tabular-nums">
+        {leftContent !== undefined ? (
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">{leftContent}</div>
+        ) : active ? (
+          <Volume2Icon className="size-3.5 shrink-0 text-foreground" />
         ) : (
-          <VolumeXIcon className="size-3.5 text-thermal-hot" />
+          <VolumeXIcon className="size-3.5 shrink-0 text-thermal-hot" />
         )}
         <span
           ref={labelRef}
-          className="rounded bg-card/80 px-1 py-0.5 font-mono text-[11px] font-semibold leading-none text-foreground"
+          className="shrink-0 rounded bg-card/80 px-1 py-0.5 font-mono text-[11px] font-semibold leading-none text-foreground"
         >
           {active ? `${value}%` : "OFF"}
         </span>
@@ -377,7 +386,7 @@ const MediaPane = React.memo(function MediaPane({
   large = false,
   className,
 }: {
-  onMediaAction: (action: "toggle" | "next" | "prev") => void
+  onMediaAction: (action: MediaAction, sourceId?: string) => void
   large?: boolean
   className?: string
 }) {
@@ -395,6 +404,10 @@ const MediaPane = React.memo(function MediaPane({
 
   const playing = media?.playing ?? false
   const showArt = ver > 0 && !thumbBroken
+  const sources = media?.sources ?? EMPTY_SOURCES
+  const hasMultipleSources = sources.length > 1
+  const activeSourceId =
+    media?.sourceId || sources.find((s) => s.playing)?.id || sources[0]?.id
 
   return (
     <div
@@ -423,22 +436,60 @@ const MediaPane = React.memo(function MediaPane({
         </>
       )}
 
-      <div className="relative flex items-center justify-between gap-2">
-        <Badge
-          variant="secondary"
-          className={cn(
-            "gap-1.5 transition-colors duration-200",
-            showArt && "border-white/10 bg-black/55 text-white"
-          )}
-        >
-          <span
+      <div className="relative flex min-w-0 items-center justify-between gap-1.5">
+        {hasMultipleSources ? (
+          <div className="flex min-w-0 items-center gap-1 overflow-x-auto no-scrollbar">
+            {sources.map((src) => {
+              const selected = src.id === activeSourceId
+              return (
+                <button
+                  key={src.id}
+                  type="button"
+                  title={src.title ? `${src.name} — ${src.title}` : src.name}
+                  onClick={() => onMediaAction("select", src.id)}
+                  className={cn(
+                    "inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium leading-tight transition-colors duration-150",
+                    showArt
+                      ? selected
+                        ? "border-white/30 bg-white/90 text-black"
+                        : "border-white/10 bg-black/50 text-white/80 hover:bg-black/70 hover:text-white"
+                      : selected
+                        ? "border-foreground/20 bg-primary text-primary-foreground"
+                        : "border-border/70 bg-secondary/80 text-muted-foreground hover:bg-secondary hover:text-foreground"
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "size-1.5 shrink-0 rounded-full",
+                      src.playing
+                        ? "bg-thermal-cool animate-pulse"
+                        : selected
+                          ? "bg-current opacity-65"
+                          : "bg-muted-foreground/50"
+                    )}
+                  />
+                  <span className="max-w-20 truncate">{src.name}</span>
+                </button>
+              )
+            })}
+          </div>
+        ) : (
+          <Badge
+            variant="secondary"
             className={cn(
-              "size-1.5 rounded-full transition-colors duration-200",
-              playing ? "bg-thermal-cool animate-pulse" : "bg-muted-foreground/60"
+              "gap-1.5 transition-colors duration-200",
+              showArt && "border-white/10 bg-black/55 text-white"
             )}
-          />
-          {media?.app || "Media"}
-        </Badge>
+          >
+            <span
+              className={cn(
+                "size-1.5 rounded-full transition-colors duration-200",
+                playing ? "bg-thermal-cool animate-pulse" : "bg-muted-foreground/60"
+              )}
+            />
+            {media?.app || "Media"}
+          </Badge>
+        )}
       </div>
 
       <div className="relative flex flex-col gap-2">
@@ -498,7 +549,7 @@ const MediaPane = React.memo(function MediaPane({
 const AudioPane = React.memo(function AudioPane({
   onAudioChange,
 }: {
-  onAudioChange: (patch: { volume?: number; mute?: boolean; micMute?: boolean }) => void
+  onAudioChange: (patch: AudioPatch) => void
 }) {
   const audio = React.useSyncExternalStore(deckStore.subscribeAudio, deckStore.getAudio)
   const vol = audio?.volume ?? 0
@@ -566,8 +617,8 @@ const DeckBarMode = React.memo(function DeckBarMode({
 }: {
   w: number
   h: number
-  onMediaAction: (action: "toggle" | "next" | "prev") => void
-  onAudioChange: (patch: { volume?: number; mute?: boolean; micMute?: boolean }) => void
+  onMediaAction: (action: MediaAction, sourceId?: string) => void
+  onAudioChange: (patch: AudioPatch) => void
 }) {
   const media = React.useSyncExternalStore(deckStore.subscribeMedia, deckStore.getMedia)
   const audio = React.useSyncExternalStore(deckStore.subscribeAudio, deckStore.getAudio)
@@ -576,11 +627,20 @@ const DeckBarMode = React.memo(function DeckBarMode({
   const muted = audio?.muted ?? false
   const micMuted = audio?.micMuted ?? false
   const ver = media?.thumbVer ?? 0
+  const sources = media?.sources ?? EMPTY_SOURCES
 
   const handleVolumeChange = React.useCallback(
     (v: number) => onAudioChange({ volume: v }),
     [onAudioChange]
   )
+
+  const cycleSource = React.useCallback(() => {
+    if (sources.length <= 1) return
+    const curId = media?.sourceId || sources.find((s) => s.playing)?.id || sources[0].id
+    const idx = sources.findIndex((s) => s.id === curId)
+    const next = sources[(idx + 1) % sources.length]
+    if (next) onMediaAction("select", next.id)
+  }, [media?.sourceId, onMediaAction, sources])
 
   const showMeta = w >= 310
   const showSlider = w >= 420 || (w >= 260 && w < 310)
@@ -610,15 +670,33 @@ const DeckBarMode = React.memo(function DeckBarMode({
           )}
           <div className="flex min-w-0 flex-col gap-0.5">
             {tallBar && media?.app && (
-              <span className="flex items-center gap-1 text-[10px] font-medium text-muted-foreground">
-                <span
-                  className={cn(
-                    "size-1.5 rounded-full",
-                    playing ? "bg-thermal-cool animate-pulse" : "bg-muted-foreground/60"
-                  )}
-                />
-                {media.app}
-              </span>
+              sources.length > 1 ? (
+                <button
+                  type="button"
+                  onClick={cycleSource}
+                  title="Switch media source"
+                  className="inline-flex w-fit items-center gap-1 rounded-full border border-border/70 bg-secondary/70 px-1.5 py-0.5 text-[10px] font-medium text-foreground transition-colors hover:bg-secondary"
+                >
+                  <span
+                    className={cn(
+                      "size-1.5 rounded-full",
+                      playing ? "bg-thermal-cool animate-pulse" : "bg-muted-foreground/60"
+                    )}
+                  />
+                  <span className="truncate">{media.app}</span>
+                  <span className="text-muted-foreground">({sources.length})</span>
+                </button>
+              ) : (
+                <span className="flex items-center gap-1 text-[10px] font-medium text-muted-foreground">
+                  <span
+                    className={cn(
+                      "size-1.5 rounded-full",
+                      playing ? "bg-thermal-cool animate-pulse" : "bg-muted-foreground/60"
+                    )}
+                  />
+                  {media.app}
+                </span>
+              )
             )}
             <span
               className={cn(
@@ -664,7 +742,7 @@ const DeckBarMode = React.memo(function DeckBarMode({
 
       {showSlider && (
         <div className="min-w-24 flex-1 max-w-60">
-          <HorizontalVolumePill
+          <HorizontalSpringFader
             value={vol}
             muted={muted}
             onChange={handleVolumeChange}
@@ -704,8 +782,8 @@ const DeckSquareMode = React.memo(function DeckSquareMode({
   onMediaAction,
   onAudioChange,
 }: {
-  onMediaAction: (action: "toggle" | "next" | "prev") => void
-  onAudioChange: (patch: { volume?: number; mute?: boolean; micMute?: boolean }) => void
+  onMediaAction: (action: MediaAction, sourceId?: string) => void
+  onAudioChange: (patch: AudioPatch) => void
 }) {
   const audio = React.useSyncExternalStore(deckStore.subscribeAudio, deckStore.getAudio)
   const vol = audio?.volume ?? 0
@@ -720,7 +798,7 @@ const DeckSquareMode = React.memo(function DeckSquareMode({
     <div className="flex h-full flex-col overflow-hidden">
       <MediaPane onMediaAction={onMediaAction} className="min-h-0 flex-1" />
       <div className="flex shrink-0 items-center gap-1.5 border-t bg-card p-2">
-        <HorizontalVolumePill
+        <HorizontalSpringFader
           value={vol}
           muted={muted}
           onChange={handleVolumeChange}

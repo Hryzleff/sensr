@@ -22,8 +22,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use sysinfo::{
-    get_ram_stats, now_unix_ms, DiskVolume, ProcEntry, ProcessMonitor, RamStats, SpikeEvent,
-    SpikeTracker, VolumeCache,
+    get_foreground_app, get_ram_stats, now_unix_ms, DiskVolume, ProcEntry, ProcessMonitor,
+    RamStats, SpikeEvent, SpikeTracker, VolumeCache,
 };
 
 const HOST: &str = "0.0.0.0";
@@ -261,6 +261,7 @@ struct Snapshot {
     media: MediaState,
     audio: AudioState,
     alerts: Vec<ThermalAlert>,
+    foreground_app: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -465,8 +466,10 @@ pub fn current_lan_url(port: u16) -> String {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct MediaCmdBody {
     action: String,
+    source_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -475,6 +478,8 @@ struct AudioCmdBody {
     volume: Option<u8>,
     mute: Option<bool>,
     mic_mute: Option<bool>,
+    app_id: Option<String>,
+    output_id: Option<String>,
 }
 
 // --- Sensor Helpers ---
@@ -692,6 +697,7 @@ fn build_snapshot(
     spikes: Vec<SpikeEvent>,
     media: MediaState,
     audio: AudioState,
+    foreground_app: Option<String>,
 ) -> Snapshot {
     let rval = |s: Option<&FlatSensor>| s.and_then(|x| x.value).map(round1);
 
@@ -952,6 +958,7 @@ fn build_snapshot(
         media,
         audio,
         alerts,
+        foreground_app,
     }
 }
 
@@ -1263,13 +1270,26 @@ struct AppState {
     media_hub: MediaHub,
 }
 
+fn is_valid_layout_value(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Array(arr) => arr.len() <= 32,
+        serde_json::Value::Object(map) => map
+            .get("pages")
+            .and_then(|p| p.as_array())
+            .map(|pages| (1..=12).contains(&pages.len()))
+            .unwrap_or(false),
+        serde_json::Value::Null => true,
+        _ => false,
+    }
+}
+
 fn load_saved_layout(path: &Path) -> Option<String> {
     let raw = fs::read_to_string(path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    if val.is_array() {
-        serde_json::to_string(&val).ok()
-    } else {
+    if val.is_null() || !is_valid_layout_value(&val) {
         None
+    } else {
+        serde_json::to_string(&val).ok()
     }
 }
 
@@ -1344,6 +1364,7 @@ fn collect_full_snapshot(state: &AppState) -> Result<Snapshot, String> {
     let volumes = state.vol_cache.lock().unwrap().get();
     let audio = state.audio_hub.snapshot();
     let media = state.media_hub.snapshot();
+    let foreground_app = get_foreground_app();
 
     let cpu_tctl = find_cpu_temp(&flat).and_then(|s| s.value);
     let cpu_pwr = find_cpu_power(&flat).and_then(|s| s.value).map(round1);
@@ -1363,6 +1384,7 @@ fn collect_full_snapshot(state: &AppState) -> Result<Snapshot, String> {
         recent_spikes,
         media,
         audio,
+        foreground_app,
     ))
 }
 
@@ -1713,7 +1735,7 @@ fn read_http_request(stream: &mut TcpStream, carry: &mut Vec<u8>) -> Option<Pars
         .get("content-length")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0)
-        .min(8192);
+        .min(65536);
 
     let mut body = raw[hend..].to_vec();
     while body.len() < content_len {
@@ -1774,7 +1796,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         }
                         continue;
                     };
-                    match state.media_hub.trigger(&cmd.action) {
+                    match state.media_hub.trigger(&cmd.action, cmd.source_id.as_deref()) {
                         Ok(media) => {
                             broadcast_media(&state, &media);
                             let body = serde_json::to_vec(
@@ -1824,7 +1846,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         }
                         continue;
                     };
-                    match state.audio_hub.apply(cmd.volume, cmd.mute, cmd.mic_mute) {
+                    match state.audio_hub.apply(
+                        cmd.volume,
+                        cmd.mute,
+                        cmd.mic_mute,
+                        cmd.app_id,
+                        cmd.output_id,
+                    ) {
                         Ok(audio) => {
                             broadcast_audio(&state, &audio);
                             let body = serde_json::to_vec(
@@ -1874,12 +1902,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         }
                         continue;
                     };
-                    let valid = match &val {
-                        serde_json::Value::Array(arr) => arr.len() <= 32,
-                        serde_json::Value::Null => true,
-                        _ => false,
-                    };
-                    if !valid {
+                    if !is_valid_layout_value(&val) {
                         let _ = write_response(
                             &mut stream,
                             "400 Bad Request",
@@ -2103,6 +2126,14 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
 }
 
 fn resolve_data_dir(exe_dir: &Path) -> PathBuf {
+    if let Ok(custom) = env::var("SENSR_DATA_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let dir = PathBuf::from(trimmed);
+            let _ = fs::create_dir_all(&dir);
+            return dir;
+        }
+    }
     let dir = env::var("APPDATA")
         .map(|a| PathBuf::from(a).join("Sensr"))
         .unwrap_or_else(|_| exe_dir.to_path_buf());

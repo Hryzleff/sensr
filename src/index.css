@@ -192,3 +192,26 @@
     display: flex;
   }
 }
+
+.safe-area-panel {
+  padding-top: max(0.625rem, env(safe-area-inset-top));
+  padding-right: max(0.625rem, env(safe-area-inset-right));
+  padding-bottom: max(0.625rem, env(safe-area-inset-bottom));
+  padding-left: max(0.625rem, env(safe-area-inset-left));
+}
+
+.safe-area-top {
+  padding-top: max(0.625rem, env(safe-area-inset-top));
+}
+
+.safe-area-bottom-dot {
+  bottom: max(0.375rem, env(safe-area-inset-bottom));
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}

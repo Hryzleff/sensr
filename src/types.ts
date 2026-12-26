@@ -56,6 +56,13 @@ export interface SpikeEvent {
   durationSec: number
 }
 
+export interface MediaSource {
+  id: string
+  name: string
+  title: string
+  playing: boolean
+}
+
 export interface MediaState {
   hasSession: boolean
   playing: boolean
@@ -63,6 +70,21 @@ export interface MediaState {
   artist: string
   app: string
   thumbVer: number
+  sourceId?: string
+  sources?: MediaSource[]
+}
+
+export interface AudioSession {
+  id: string
+  name: string
+  volume: number
+  muted: boolean
+}
+
+export interface AudioOutput {
+  id: string
+  name: string
+  active: boolean
 }
 
 export interface AudioState {
@@ -70,6 +92,18 @@ export interface AudioState {
   muted: boolean
   micMuted: boolean
   hasMic: boolean
+  sessions?: AudioSession[]
+  outputs?: AudioOutput[]
+}
+
+export type MediaAction = "toggle" | "next" | "prev" | "select"
+
+export interface AudioPatch {
+  volume?: number
+  mute?: boolean
+  micMute?: boolean
+  appId?: string
+  outputId?: string
 }
 
 export interface ThermalAlert {
@@ -115,6 +149,7 @@ export interface Snapshot {
   media: MediaState
   audio: AudioState
   alerts: ThermalAlert[]
+  foregroundApp?: string | null
 }
 
 export interface ChartPoint {

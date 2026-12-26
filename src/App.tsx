@@ -63,10 +63,12 @@ import { StreamDeckCard } from "@/components/StreamDeckCard"
 import { deckStore } from "@/lib/deckStore"
 import { panelLayoutStore } from "@/lib/panelLayout"
 import type {
+  AudioPatch,
   AudioState,
   ChartPoint,
   HealthResponse,
   HistoryResponse,
+  MediaAction,
   MediaState,
   MetricStats,
   RangeKey,
@@ -217,11 +219,9 @@ export default function App() {
   const [streamError, setStreamError] = React.useState<string | null>(null)
   const [health, setHealth] = React.useState<HealthResponse | null>(null)
 
-  // Serialized + coalesced audio control queue & optimistic lock window
+  // Serialized + per-target coalesced audio control queue & optimistic lock window
   const audioInFlightRef = React.useRef(false)
-  const audioQueuedRef = React.useRef<{ volume?: number; mute?: boolean; micMute?: boolean } | null>(
-    null
-  )
+  const audioQueueRef = React.useRef<Map<string, AudioPatch>>(new Map())
   const optimisticAudioUntilRef = React.useRef(0)
 
   React.useEffect(() => {
@@ -278,7 +278,7 @@ export default function App() {
         }
         const holdAudio =
           audioInFlightRef.current ||
-          audioQueuedRef.current !== null ||
+          audioQueueRef.current.size > 0 ||
           Date.now() < optimisticAudioUntilRef.current
         setSnapshot(data.snapshot)
         if (!holdAudio) {
@@ -300,7 +300,7 @@ export default function App() {
       try {
         if (
           audioInFlightRef.current ||
-          audioQueuedRef.current !== null ||
+          audioQueueRef.current.size > 0 ||
           Date.now() < optimisticAudioUntilRef.current
         ) {
           return
@@ -385,15 +385,31 @@ export default function App() {
   }, [])
 
   const handleMediaAction = React.useCallback(
-    async (action: "toggle" | "next" | "prev") => {
+    async (action: MediaAction, sourceId?: string) => {
       if (action === "toggle") {
         deckStore.updateMedia((prev) => (prev ? { ...prev, playing: !prev.playing } : prev))
+      } else if (action === "select" && sourceId) {
+        deckStore.updateMedia((prev) => {
+          if (!prev) return prev
+          const matched = prev.sources?.find((s) => s.id === sourceId)
+          return {
+            ...prev,
+            sourceId,
+            ...(matched
+              ? {
+                  app: matched.name,
+                  title: matched.title || prev.title,
+                  playing: matched.playing,
+                }
+              : {}),
+          }
+        })
       }
       try {
         const res = await fetch("/api/control/media", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action }),
+          body: JSON.stringify(sourceId ? { action, sourceId } : { action }),
         })
         if (res.ok) {
           const body = (await res.json()) as { media?: MediaState }
@@ -412,9 +428,13 @@ export default function App() {
     if (audioInFlightRef.current) return
     audioInFlightRef.current = true
     try {
-      while (audioQueuedRef.current !== null) {
-        const payload = audioQueuedRef.current
-        audioQueuedRef.current = null
+      while (audioQueueRef.current.size > 0) {
+        const nextEntry = audioQueueRef.current.entries().next().value as
+          | [string, AudioPatch]
+          | undefined
+        if (!nextEntry) break
+        const [key, payload] = nextEntry
+        audioQueueRef.current.delete(key)
         const res = await fetch("/api/control/audio", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -422,7 +442,7 @@ export default function App() {
         })
         if (res.ok) {
           const body = (await res.json()) as { audio?: AudioState }
-          if (body.audio && audioQueuedRef.current === null) {
+          if (body.audio && audioQueueRef.current.size === 0) {
             deckStore.setAudio(body.audio)
           }
         }
@@ -436,20 +456,72 @@ export default function App() {
   }, [])
 
   const handleAudioChange = React.useCallback(
-    (patch: { volume?: number; mute?: boolean; micMute?: boolean }) => {
+    (patch: AudioPatch) => {
       optimisticAudioUntilRef.current = Date.now() + 700
+      let autoUnmute = false
       deckStore.updateAudio((prev) => {
         if (!prev) return prev
+        if (patch.outputId !== undefined) {
+          return {
+            ...prev,
+            outputs: prev.outputs?.map((o) => ({
+              ...o,
+              active: o.id === patch.outputId,
+            })),
+          }
+        }
+        if (patch.appId !== undefined) {
+          return {
+            ...prev,
+            sessions: prev.sessions?.map((s) => {
+              if (s.id !== patch.appId) return s
+              const next = { ...s }
+              if (patch.volume !== undefined) {
+                next.volume = patch.volume
+                if (patch.volume > 0 && s.muted && patch.mute === undefined) {
+                  next.muted = false
+                  autoUnmute = true
+                }
+              }
+              if (patch.mute !== undefined) next.muted = patch.mute
+              return next
+            }),
+          }
+        }
         const nextAudio = { ...prev }
         if (patch.volume !== undefined) {
           nextAudio.volume = patch.volume
-          if (patch.volume > 0) nextAudio.muted = false
+          if (patch.volume > 0 && prev.muted && patch.mute === undefined) {
+            nextAudio.muted = false
+            autoUnmute = true
+          }
         }
         if (patch.mute !== undefined) nextAudio.muted = patch.mute
         if (patch.micMute !== undefined) nextAudio.micMuted = patch.micMute
         return nextAudio
       })
-      audioQueuedRef.current = { ...(audioQueuedRef.current ?? {}), ...patch }
+
+      const key =
+        patch.outputId !== undefined
+          ? "output"
+          : patch.appId !== undefined
+            ? `app:${patch.appId}`
+            : "master"
+      const prevQueued = audioQueueRef.current.get(key)
+      const merged: AudioPatch = {
+        ...(prevQueued ?? {}),
+        ...patch,
+        ...(autoUnmute ? { mute: false } : {}),
+      }
+      if (
+        patch.volume !== undefined &&
+        patch.volume > 0 &&
+        patch.mute === undefined &&
+        merged.mute === true
+      ) {
+        delete merged.mute
+      }
+      audioQueueRef.current.set(key, merged)
       void flushAudioQueue()
     },
     [flushAudioQueue]

@@ -10,11 +10,15 @@ import {
   HardDriveIcon,
   MemoryStickIcon,
   NetworkIcon,
+  SlidersHorizontalIcon,
+  Volume2Icon,
+  VolumeXIcon,
   ZapIcon,
 } from "lucide-react"
 import { Area, AreaChart, CartesianGrid, ReferenceLine, XAxis, YAxis } from "recharts"
 
 import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
 import {
   Card,
   CardAction,
@@ -30,11 +34,15 @@ import {
 } from "@/components/ui/chart"
 import { Progress } from "@/components/ui/progress"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { StreamDeckCard } from "@/components/StreamDeckCard"
+import { HorizontalSpringFader, StreamDeckCard } from "@/components/StreamDeckCard"
+import { deckStore } from "@/lib/deckStore"
 import type { WidgetId } from "@/lib/panelLayout"
 import { useBoxSize } from "@/lib/useBoxSize"
 import type {
+  AudioPatch,
+  AudioSession,
   ChartPoint,
+  MediaAction,
   MetricStats,
   ProcEntry,
   RangeKey,
@@ -2068,6 +2076,228 @@ const SpikesWidget = React.memo(function SpikesWidget({
   )
 })
 
+/* ============================================================================
+ * 12. Mixer Widget — 1-tap audio outputs + per-app 120fps GPU spring faders
+ * ==========================================================================*/
+function shortOutputName(raw: string): string {
+  const trimmed = raw.trim()
+  const match = /^([^(]+?)\s*\((.+)\)$/.exec(trimmed)
+  if (match) {
+    const outer = match[1].trim()
+    const inner = match[2].trim()
+    if (inner.length > outer.length) {
+      const cleaned = inner.replace(/^\d+-\s*/, "").trim()
+      if (cleaned) return cleaned
+    }
+  }
+  return trimmed
+}
+
+const MixerSessionRow = React.memo(function MixerSessionRow({
+  session,
+  compact,
+  wide,
+  onAudioChange,
+}: {
+  session: AudioSession
+  compact: boolean
+  wide: boolean
+  onAudioChange: (patch: AudioPatch) => void
+}) {
+  const handleVolume = React.useCallback(
+    (v: number) => onAudioChange({ appId: session.id, volume: v }),
+    [onAudioChange, session.id]
+  )
+  const handleMute = React.useCallback(
+    () => onAudioChange({ appId: session.id, mute: !session.muted }),
+    [onAudioChange, session.id, session.muted]
+  )
+
+  return (
+    <div className="flex shrink-0 items-center gap-1.5">
+      {wide && (
+        <span
+          title={session.name}
+          className={cn(
+            "w-24 shrink-0 truncate text-xs font-medium",
+            session.muted ? "text-muted-foreground line-through" : "text-foreground"
+          )}
+        >
+          {session.name}
+        </span>
+      )}
+      <Button
+        variant={session.muted ? "destructive" : "secondary"}
+        size={compact ? "icon-xs" : "icon-sm"}
+        className="shrink-0"
+        onClick={handleMute}
+        aria-label={`Mute ${session.name}`}
+      >
+        {session.muted ? <VolumeXIcon /> : <Volume2Icon />}
+      </Button>
+      <HorizontalSpringFader
+        value={session.volume}
+        muted={session.muted}
+        onChange={handleVolume}
+        ariaLabel={`${session.name} volume`}
+        className={cn("min-w-0 flex-1", compact ? "h-7 rounded-lg" : "h-8")}
+        leftContent={
+          wide ? (
+            <span className="sr-only">{session.name}</span>
+          ) : (
+            <span
+              className={cn(
+                "truncate text-xs font-medium",
+                session.muted ? "text-muted-foreground line-through" : "text-foreground"
+              )}
+            >
+              {session.name}
+            </span>
+          )
+        }
+      />
+    </div>
+  )
+})
+
+const EMPTY_OUTPUTS: NonNullable<import("@/types").AudioState["outputs"]> = []
+const EMPTY_SESSIONS: AudioSession[] = []
+
+const MixerWidget = React.memo(function MixerWidget({
+  colSpan,
+  rowSpan,
+  onAudioChange,
+}: {
+  colSpan: number
+  rowSpan: number
+  onAudioChange: (patch: AudioPatch) => void
+}) {
+  const audio = React.useSyncExternalStore(deckStore.subscribeAudio, deckStore.getAudio)
+  const [boxRef, { w, h }] = useBoxSize<HTMLDivElement>()
+  const effW = w || colSpan * 95
+  const effH = h || rowSpan * 95
+
+  const outputs = audio?.outputs ?? EMPTY_OUTPUTS
+  const sessions = audio?.sessions ?? EMPTY_SESSIONS
+  const activeOutput = outputs.find((o) => o.active) ?? outputs[0]
+
+  const cycleOutput = React.useCallback(() => {
+    if (outputs.length <= 1) return
+    const idx = outputs.findIndex((o) => o.active)
+    const next = outputs[(idx + 1 + outputs.length) % outputs.length]
+    if (next) onAudioChange({ outputId: next.id })
+  }, [outputs, onAudioChange])
+
+  // Compact 1-row bar mode
+  if (effH < 125) {
+    const visibleSessions = sessions.slice(0, effW >= 420 ? 2 : 1)
+    return (
+      <Card
+        ref={boxRef}
+        size="sm"
+        className="flex h-full min-h-0 items-center justify-between gap-2 overflow-hidden px-2.5 py-1.5"
+      >
+        {activeOutput && (
+          <button
+            type="button"
+            title={activeOutput.name}
+            onClick={cycleOutput}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-chart-3/50 bg-chart-3/12 px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-chart-3/20"
+          >
+            <span className="size-1.5 shrink-0 rounded-full bg-thermal-cool" />
+            <span className="max-w-28 truncate">{shortOutputName(activeOutput.name)}</span>
+          </button>
+        )}
+        {visibleSessions.length === 0 ? (
+          <span className="truncate text-xs text-muted-foreground">No active audio apps</span>
+        ) : (
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            {visibleSessions.map((s) => (
+              <div key={s.id} className="min-w-0 flex-1">
+                <MixerSessionRow
+                  session={s}
+                  compact
+                  wide={false}
+                  onAudioChange={onAudioChange}
+                />
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+    )
+  }
+
+  const compactRows = effH < 195
+  const wideRows = effW >= 360
+
+  return (
+    <Card ref={boxRef} size="sm" className="flex h-full min-h-0 flex-col gap-2 overflow-hidden">
+      <CardHeader className="shrink-0">
+        <CardTitle className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+          <SlidersHorizontalIcon className="size-3.5 shrink-0" />
+          Mixer
+        </CardTitle>
+        <CardAction>
+          <Badge variant="secondary" className="font-mono text-[10px] tabular-nums">
+            {sessions.length} {sessions.length === 1 ? "app" : "apps"}
+          </Badge>
+        </CardAction>
+      </CardHeader>
+
+      {outputs.length > 0 && (
+        <div className="flex shrink-0 items-center gap-1 overflow-x-auto px-(--card-spacing) no-scrollbar">
+          {outputs.map((out) => (
+            <button
+              key={out.id}
+              type="button"
+              title={out.name}
+              onClick={() => {
+                if (!out.active) onAudioChange({ outputId: out.id })
+              }}
+              className={cn(
+                "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] leading-tight transition-colors duration-150",
+                out.active
+                  ? "border-chart-3/50 bg-chart-3/12 font-medium text-foreground"
+                  : "border-border/70 bg-muted/30 text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+              )}
+            >
+              <span
+                className={cn(
+                  "size-1.5 shrink-0 rounded-full",
+                  out.active ? "bg-thermal-cool" : "bg-muted-foreground/45"
+                )}
+              />
+              <span className={cn("truncate", effW >= 360 ? "max-w-44" : "max-w-32")}>
+                {shortOutputName(out.name)}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      <CardContent className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto no-scrollbar">
+        {sessions.length === 0 ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-1.5 text-center text-muted-foreground">
+            <Volume2Icon className="size-4 opacity-50" />
+            <span className="text-xs">No active audio apps</span>
+          </div>
+        ) : (
+          sessions.map((session) => (
+            <MixerSessionRow
+              key={session.id}
+              session={session}
+              compact={compactRows}
+              wide={wideRows}
+              onAudioChange={onAudioChange}
+            />
+          ))
+        )}
+      </CardContent>
+    </Card>
+  )
+})
+
 const EMPTY_PROCS: ProcEntry[] = []
 const EMPTY_SPIKES: SpikeEvent[] = []
 
@@ -2080,8 +2310,8 @@ export interface RenderWidgetProps {
   onRangeChange: (r: RangeKey) => void
   activePoints: ChartPoint[]
   cpuStats: MetricStats
-  onMediaAction: (action: "toggle" | "next" | "prev") => void
-  onAudioChange: (patch: { volume?: number; mute?: boolean; micMute?: boolean }) => void
+  onMediaAction: (action: MediaAction, sourceId?: string) => void
+  onAudioChange: (patch: AudioPatch) => void
 }
 
 export const PanelWidgetRenderer = React.memo(function PanelWidgetRenderer({
@@ -2148,6 +2378,14 @@ export const PanelWidgetRenderer = React.memo(function PanelWidgetRenderer({
           rowSpan={rowSpan}
           className="h-full"
           onMediaAction={onMediaAction}
+          onAudioChange={onAudioChange}
+        />
+      )
+    case "mixer":
+      return (
+        <MixerWidget
+          colSpan={colSpan}
+          rowSpan={rowSpan}
           onAudioChange={onAudioChange}
         />
       )

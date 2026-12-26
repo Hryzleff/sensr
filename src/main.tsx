@@ -5,10 +5,19 @@ import { TooltipProvider } from "@/components/ui/tooltip"
 import App from "./App"
 import "./index.css"
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <TooltipProvider>
-      <App />
-    </TooltipProvider>
-  </StrictMode>
-)
+async function boot() {
+  if (import.meta.env.VITE_DEMO === "true") {
+    const { installDemoMode } = await import("./lib/demoMode")
+    installDemoMode()
+  }
+
+  createRoot(document.getElementById("root")!).render(
+    <StrictMode>
+      <TooltipProvider>
+        <App />
+      </TooltipProvider>
+    </StrictMode>
+  )
+}
+
+void boot()

@@ -119,10 +119,16 @@ pub fn is_pawnio_installed() -> bool {
 }
 
 pub fn ensure_single_instance(port: u16, wait_for_handoff: bool) -> Option<HANDLE> {
+    let mutex_name = if port == 3845 {
+        "Local\\SensrAppSingletonMutex".to_string()
+    } else {
+        format!("Local\\SensrAppSingletonMutex_{port}")
+    };
+    let mutex_w = to_wide(&mutex_name);
     let attempts = if wait_for_handoff { 40 } else { 1 };
     for i in 0..attempts {
         unsafe {
-            let Ok(handle) = CreateMutexW(None, false, w!("Local\\SensrAppSingletonMutex")) else {
+            let Ok(handle) = CreateMutexW(None, false, PCWSTR(mutex_w.as_ptr())) else {
                 return None;
             };
             if GetLastError() != ERROR_ALREADY_EXISTS {
