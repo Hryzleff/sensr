@@ -2,22 +2,25 @@ use std::env;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, GetLastError, GlobalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE,
+    HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -25,19 +28,21 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_SZ,
 };
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, SHGetKnownFolderPath, ShellExecuteW,
+    Shell_NotifyIconW, KF_FLAG_DEFAULT, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem,
-    TrackPopupMenuEx, TranslateMessage, HICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    SetMenuDefaultItem, TrackPopupMenuEx, TranslateMessage, HICON, LR_DEFAULTCOLOR, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -46,6 +51,7 @@ const ID_OPEN: u32 = 1001;
 const ID_ELEVATE: u32 = 1002;
 const ID_QR: u32 = 1003;
 const ID_COPY: u32 = 1004;
+const ID_REVOKE: u32 = 1007;
 const ID_AUTOSTART: u32 = 1005;
 const ID_QUIT: u32 = 1006;
 
@@ -57,7 +63,7 @@ const PAWNIO_SUBKEY: PCWSTR = w!("SYSTEM\\CurrentControlSet\\Services\\PawnIO");
 struct TrayContext {
     port: u16,
     lan_url_fn: fn(u16) -> String,
-    auth_token: Option<String>,
+    auth: Arc<crate::AuthManager>,
     hicon_raw: isize,
     taskbar_created_msg: u32,
 }
@@ -69,10 +75,10 @@ impl TrayContext {
     fn lan_url(&self) -> String {
         (self.lan_url_fn)(self.port)
     }
-    fn pair_url(&self) -> String {
+    fn mint_pair_url(&self) -> String {
         let lan = self.lan_url();
-        match self.auth_token.as_deref() {
-            Some(tok) => format!("{lan}/?token={tok}"),
+        match self.auth.mint_pair_code() {
+            Some((code, _)) => format!("{lan}/?pair={code}"),
             None => lan,
         }
     }
@@ -136,13 +142,21 @@ pub fn ensure_single_instance(port: u16, wait_for_handoff: bool) -> Option<HANDL
     let attempts = if wait_for_handoff { 40 } else { 1 };
     for i in 0..attempts {
         unsafe {
-            let Ok(handle) = CreateMutexW(None, false, PCWSTR(mutex_w.as_ptr())) else {
-                return None;
-            };
-            if GetLastError() != ERROR_ALREADY_EXISTS {
-                return Some(handle);
+            match CreateMutexW(None, false, PCWSTR(mutex_w.as_ptr())) {
+                Ok(handle) => {
+                    if GetLastError() != ERROR_ALREADY_EXISTS {
+                        return Some(handle);
+                    }
+                    let _ = CloseHandle(handle);
+                }
+                Err(_) => {
+                    // ERROR_ACCESS_DENIED happens when an elevated Sensr owns the mutex:
+                    // treat as already running (retry during handoff, or focus browser).
+                    if GetLastError() != ERROR_ACCESS_DENIED {
+                        return None;
+                    }
+                }
             }
-            let _ = CloseHandle(handle);
         }
         if i + 1 < attempts {
             thread::sleep(Duration::from_millis(100));
@@ -168,7 +182,7 @@ pub fn open_url(url: &str) {
     }
 }
 
-/// Prompt UAC to launch an elevated Sensr instance; if accepted, cleanly terminate this instance.
+/// Prompt UAC to launch an elevated Sensr instance; if accepted, signal tray thread for clean exit.
 pub fn trigger_elevated_relaunch(open_browser: bool) -> bool {
     let Ok(exe) = env::current_exe() else {
         return false;
@@ -194,14 +208,21 @@ pub fn trigger_elevated_relaunch(open_browser: bool) -> bool {
 
     // ShellExecuteW returns > 32 on success (user accepted UAC)
     if (rc.0 as isize) > 32 {
-        cleanup_tray_icon();
-        std::process::exit(0);
+        let raw = TRAY_HWND.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        } else {
+            std::process::exit(0);
+        }
+        return true;
     }
     false
 }
 
 fn cleanup_tray_icon() {
-    let raw = TRAY_HWND.load(Ordering::Relaxed);
+    let raw = TRAY_HWND.swap(0, Ordering::AcqRel);
     if raw != 0 {
         if let Some(ctx) = TRAY_CTX.get() {
             let hwnd = HWND(raw as *mut _);
@@ -214,7 +235,26 @@ fn cleanup_tray_icon() {
     }
 }
 
-fn copy_to_clipboard(text: &str) {
+unsafe fn set_clipboard_dword_format(name: PCWSTR, value: u32) {
+    let fmt = unsafe { RegisterClipboardFormatW(name) };
+    if fmt == 0 {
+        return;
+    }
+    if let Ok(hmem) = unsafe { GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of::<u32>()) } {
+        let dst = unsafe { GlobalLock(hmem) } as *mut u32;
+        if dst.is_null() {
+            let _ = unsafe { GlobalFree(Some(hmem)) };
+            return;
+        }
+        unsafe { *dst = value };
+        let _ = unsafe { GlobalUnlock(hmem) };
+        if unsafe { SetClipboardData(fmt, Some(HANDLE(hmem.0))) }.is_err() {
+            let _ = unsafe { GlobalFree(Some(hmem)) };
+        }
+    }
+}
+
+fn copy_to_clipboard(text: &str, sensitive: bool) {
     let wide = to_wide(text);
     let byte_len = wide.len() * std::mem::size_of::<u16>();
     unsafe {
@@ -224,14 +264,78 @@ fn copy_to_clipboard(text: &str) {
         let _ = EmptyClipboard();
         if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) {
             let dst = GlobalLock(hmem) as *mut u16;
-            if !dst.is_null() {
+            if dst.is_null() {
+                let _ = GlobalFree(Some(hmem));
+            } else {
                 ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
                 let _ = GlobalUnlock(hmem);
-                let _ = SetClipboardData(13, Some(HANDLE(hmem.0)));
+                if SetClipboardData(13, Some(HANDLE(hmem.0))).is_err() {
+                    let _ = GlobalFree(Some(hmem));
+                }
             }
+        }
+        if sensitive {
+            // Exclude pairing link from Windows Clipboard History & Cloud Sync
+            set_clipboard_dword_format(w!("ExcludeClipboardContentFromMonitorProcessing"), 1);
+            set_clipboard_dword_format(w!("CanIncludeInClipboardHistory"), 0);
+            set_clipboard_dword_format(w!("CanUploadToCloudClipboard"), 0);
         }
         let _ = CloseClipboard();
     }
+}
+
+/// Resolve absolute `%SystemRoot%\System32\schtasks.exe` via GetSystemDirectoryW (blocks DLL/EXE hijacking in app dir).
+fn system_schtasks_path() -> Option<PathBuf> {
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    let sys_dir = String::from_utf16_lossy(&buf[..len]);
+    let p = PathBuf::from(sys_dir).join("schtasks.exe");
+    if p.is_file() { Some(p) } else { None }
+}
+
+/// Enforce integrity boundary using kernel-resolved Known Folders (cannot be spoofed via env vars)
+/// and return the canonical real path (defeating NTFS directory junctions).
+pub fn protected_program_files_exe(exe: &Path) -> Option<PathBuf> {
+    let canon_exe = std::fs::canonicalize(exe).ok()?;
+    let canon_str = canon_exe.to_string_lossy();
+    let exe_lower = canon_str.to_ascii_lowercase();
+    for folder_id in [&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86] {
+        let dir_str = unsafe {
+            let Ok(pw) = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None) else {
+                continue;
+            };
+            let s = pw.to_string().ok();
+            CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
+            s
+        };
+        if let Some(dir) = dir_str {
+            if let Ok(canon_dir) = std::fs::canonicalize(&dir) {
+                let mut prefix = canon_dir.to_string_lossy().to_ascii_lowercase();
+                if !prefix.ends_with('\\') {
+                    prefix.push('\\');
+                }
+                if exe_lower.starts_with(&prefix) {
+                    // Strip extended-length `\\?\` prefix for standard drive paths (`\\?\C:\...`)
+                    // so Task Scheduler and .NET bundle extraction accept the canonical path.
+                    let clean = match canon_str.strip_prefix(r"\\?\") {
+                        Some(rest)
+                            if rest.len() >= 3
+                                && rest.as_bytes()[0].is_ascii_alphabetic()
+                                && &rest.as_bytes()[1..3] == b":\\" =>
+                        {
+                            PathBuf::from(rest)
+                        }
+                        _ => canon_exe,
+                    };
+                    return Some(clean);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn has_reg_autostart() -> bool {
@@ -247,7 +351,10 @@ fn has_reg_autostart() -> bool {
 }
 
 fn has_task_autostart() -> bool {
-    Command::new("schtasks.exe")
+    let Some(schtasks) = system_schtasks_path() else {
+        return false;
+    };
+    Command::new(schtasks)
         .args(["/Query", "/TN", "Sensr"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -277,66 +384,81 @@ fn delete_reg_autostart() {
     }
 }
 
-pub fn set_autostart(enable: bool) {
+pub fn set_autostart(enable: bool) -> Result<(), String> {
     if !enable {
         delete_reg_autostart();
-        let _ = Command::new("schtasks.exe")
-            .args(["/Delete", "/TN", "Sensr", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        return;
+        if has_task_autostart() {
+            let Some(schtasks) = system_schtasks_path() else {
+                return Err("System32\\schtasks.exe not found".to_string());
+            };
+            let out = Command::new(schtasks)
+                .args(["/Delete", "/TN", "Sensr", "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("failed to run schtasks: {e}"))?;
+            if !out.status.success() {
+                return Err(
+                    "failed to remove elevated Scheduled Task (re-run as Administrator)".to_string(),
+                );
+            }
+        }
+        return Ok(());
     }
 
-    let Ok(exe) = env::current_exe() else {
-        return;
-    };
-    let cmd = format!("\"{}\" --silent", exe.display());
+    let exe = env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
 
-    // When elevated, use Task Scheduler with /RL HIGHEST so boot starts elevated without UAC prompts
+    // Only create /RL HIGHEST task when BOTH elevated AND canonical exe lives in admin-ACL Program Files
     if is_elevated() {
-        let ok = Command::new("schtasks.exe")
-            .args([
-                "/Create",
-                "/TN",
-                "Sensr",
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "HIGHEST",
-                "/TR",
-                &cmd,
-                "/F",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if ok {
-            delete_reg_autostart();
-            return;
+        if let Some(protected_exe) = protected_program_files_exe(&exe) {
+            if let Some(schtasks) = system_schtasks_path() {
+                let protected_cmd = format!("\"{}\" --silent", protected_exe.display());
+                let ok = Command::new(schtasks)
+                    .args([
+                        "/Create",
+                        "/TN",
+                        "Sensr",
+                        "/SC",
+                        "ONLOGON",
+                        "/RL",
+                        "HIGHEST",
+                        "/TR",
+                        &protected_cmd,
+                        "/F",
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if ok {
+                    delete_reg_autostart();
+                    return Ok(());
+                }
+            }
         }
     }
 
-    // Non-elevated fallback: HKCU\Run
+    let cmd = format!("\"{}\" --silent", exe.display());
+
+    // Standard-user HKCU\Run autostart (safe for any install path)
     unsafe {
         let mut hkey = Default::default();
-        if RegOpenKeyExW(
+        RegOpenKeyExW(
             HKEY_CURRENT_USER,
             RUN_SUBKEY,
             Some(0),
             KEY_SET_VALUE,
             &mut hkey,
         )
-        .is_ok()
-        {
-            let wide = to_wide(&cmd);
-            let bytes = std::slice::from_raw_parts(
-                wide.as_ptr() as *const u8,
-                wide.len() * std::mem::size_of::<u16>(),
-            );
-            let _ = RegSetValueExW(hkey, RUN_VALUE, Some(0), REG_SZ, Some(bytes));
-            let _ = RegCloseKey(hkey);
-        }
+        .ok()
+        .map_err(|e| format!("RegOpenKeyExW failed: {e}"))?;
+        let val = to_wide(&cmd);
+        let bytes = std::slice::from_raw_parts(
+            val.as_ptr() as *const u8,
+            val.len() * std::mem::size_of::<u16>(),
+        );
+        let res = RegSetValueExW(hkey, RUN_VALUE, Some(0), REG_SZ, Some(bytes));
+        let _ = RegCloseKey(hkey);
+        res.ok().map_err(|e| format!("RegSetValueExW failed: {e}"))
     }
 }
 
@@ -408,11 +530,12 @@ fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
         let open_lbl = to_wide(&format!("Open Sensr (localhost:{})", ctx.port));
         let elev_lbl = to_wide("Run as Administrator (CPU & Fans)");
         let qr_lbl = to_wide("Show LAN QR Code");
-        let copy_lbl = if ctx.auth_token.is_some() {
-            to_wide(&format!("Copy LAN Pair Link ({lan})"))
+        let copy_lbl = if ctx.auth.is_enabled() {
+            to_wide(&format!("Copy 5m Pair Link ({lan})"))
         } else {
             to_wide(&format!("Copy LAN URL ({lan})"))
         };
+        let revoke_lbl = to_wide("Revoke Paired Devices");
         let auto_lbl = to_wide("Start with Windows");
         let quit_lbl = to_wide("Quit Sensr");
 
@@ -427,6 +550,14 @@ fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
         }
         let _ = AppendMenuW(hmenu, MF_STRING, ID_QR as usize, PCWSTR(qr_lbl.as_ptr()));
         let _ = AppendMenuW(hmenu, MF_STRING, ID_COPY as usize, PCWSTR(copy_lbl.as_ptr()));
+        if ctx.auth.is_enabled() {
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                ID_REVOKE as usize,
+                PCWSTR(revoke_lbl.as_ptr()),
+            );
+        }
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         let auto_flags = MF_STRING
             | if is_autostart_enabled() {
@@ -464,8 +595,13 @@ fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
                 trigger_elevated_relaunch(false);
             }
             ID_QR => open_url(&format!("http://127.0.0.1:{}/?qr=1", ctx.port)),
-            ID_COPY => copy_to_clipboard(&ctx.pair_url()),
-            ID_AUTOSTART => set_autostart(!is_autostart_enabled()),
+            ID_COPY => copy_to_clipboard(&ctx.mint_pair_url(), ctx.auth.is_enabled()),
+            ID_REVOKE => {
+                let _ = ctx.auth.rotate_session_token();
+            }
+            ID_AUTOSTART => {
+                let _ = set_autostart(!is_autostart_enabled());
+            }
             ID_QUIT => {
                 cleanup_tray_icon();
                 PostQuitMessage(0);
@@ -501,7 +637,8 @@ unsafe extern "system" fn tray_wnd_proc(
             return LRESULT(0);
         }
     }
-    if msg == WM_DESTROY {
+    if msg == WM_CLOSE || msg == WM_DESTROY {
+        cleanup_tray_icon();
         unsafe { PostQuitMessage(0) };
         return LRESULT(0);
     }
@@ -511,7 +648,7 @@ unsafe extern "system" fn tray_wnd_proc(
 pub fn run_tray_loop(
     port: u16,
     lan_url_fn: fn(u16) -> String,
-    auth_token: Option<String>,
+    auth: Arc<crate::AuthManager>,
     open_on_start: bool,
 ) {
     unsafe {
@@ -550,7 +687,7 @@ pub fn run_tray_loop(
         let _ = TRAY_CTX.set(TrayContext {
             port,
             lan_url_fn,
-            auth_token,
+            auth,
             hicon_raw: hicon.0 as isize,
             taskbar_created_msg,
         });
@@ -563,7 +700,7 @@ pub fn run_tray_loop(
         }
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

@@ -609,8 +609,8 @@ export function installDemoMode(): void {
     const cpuLd = round1(Math.max(6, Math.min(95, 28.5 + s * 5.2)))
     const downMbps = round1(14.2 + Math.abs(s) * 9.5)
     const upMbps = round1(3.4 + Math.abs(c) * 2.1)
-    downTotalGb = round1(downTotalGb + downMbps / 8000)
-    upTotalGb = round1(upTotalGb + upMbps / 8000)
+    downTotalGb += downMbps / 8000
+    upTotalGb += upMbps / 8000
     const ramUsed = round1(16.4 + c * 0.2)
     const fps = round1(141.0 + Math.sin(tickN * 0.6) * 5.2 + Math.cos(tickN * 1.15) * 1.8)
     const frametimeMs = round1(1000 / fps)
@@ -652,8 +652,8 @@ export function installDemoMode(): void {
         adapter: "Ethernet",
         downMbps,
         upMbps,
-        downTotalGb,
-        upTotalGb,
+        downTotalGb: round1(downTotalGb),
+        upTotalGb: round1(upTotalGb),
       },
       volumes: [
         { letter: "C:", totalGb: 1000, usedGb: 480, freeGb: 520, usedPct: 48 },
@@ -994,8 +994,8 @@ export function installDemoMode(): void {
       return jsonResponse({
         ok: true,
         uptimeSec: 1842 + Math.floor((Date.now() - startedAt) / 1000),
-        rssMb: 22.4,
-        heapMb: 4.1,
+        rssMb: 28.4,
+        heapMb: 12.1,
         sseClients: Math.max(1, activeStreams.size),
         probeOk: true,
         elevated: true,
@@ -1003,7 +1003,20 @@ export function installDemoMode(): void {
         lastError: null,
         lanUrl: "http://192.168.1.42:3845",
         port: 3845,
+        authEnabled: false,
       })
+    }
+
+    if (method === "POST" && path === "/api/pair-code") {
+      return jsonResponse({
+        ok: true,
+        authEnabled: false,
+        lanUrl: "http://192.168.1.42:3845",
+      })
+    }
+
+    if (method === "POST" && path === "/api/auth/rotate") {
+      return jsonResponse({ ok: true })
     }
 
     if (method === "GET" && path === "/api/current") {

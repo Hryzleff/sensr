@@ -21,6 +21,7 @@ use super::*;
 fn run_stdout<S: AsRef<OsStr>>(cmd: S, args: &[&str]) -> Option<String> {
     let out = Command::new(cmd)
         .args(args)
+        .env("LC_NUMERIC", "C")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -211,22 +212,39 @@ fn detect_gpu_name(is_apple: bool) -> String {
     }
 }
 
-fn read_battery_temp_c() -> Option<f64> {
-    let out = run_stdout("ioreg", &["-rn", "AppleSmartBattery"])?;
-    for line in out.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("\"Temperature\"") {
-            let after = rest.trim_start().strip_prefix('=')?.trim();
-            if let Ok(raw) = after.parse::<f64>() {
-                // AppleSmartBattery reports centi-Kelvin (~29500-32500 -> ~21.85-51.85 °C)
-                let celsius = raw / 100.0 - 273.15;
-                if (10.0..=95.0).contains(&celsius) {
-                    return Some(celsius);
+fn parse_battery_temp_c(ioreg_out: &str) -> Option<f64> {
+    for line in ioreg_out.lines() {
+        let cleaned = line.trim().trim_start_matches('|').trim();
+        for (key, is_virtual_c) in [("\"VirtualTemperature\"", true), ("\"Temperature\"", false)] {
+            if let Some(rest) = cleaned.strip_prefix(key) {
+                let Some(after) = rest.trim_start().strip_prefix('=') else {
+                    continue;
+                };
+                if let Ok(raw) = after.trim().parse::<f64>() {
+                    let celsius = if is_virtual_c {
+                        raw / 100.0
+                    } else if raw > 20_000.0 {
+                        // Centi-Kelvin (~29500-32500 -> ~21.85-51.85 °C)
+                        raw / 100.0 - 273.15
+                    } else if raw > 2_000.0 {
+                        // Deci-Kelvin (~2950-3250 -> ~21.85-51.85 °C)
+                        raw / 10.0 - 273.15
+                    } else {
+                        raw / 100.0
+                    };
+                    if (10.0..=95.0).contains(&celsius) {
+                        return Some(celsius);
+                    }
                 }
             }
         }
     }
     None
+}
+
+fn read_battery_temp_c() -> Option<f64> {
+    let out = run_stdout("ioreg", &["-rn", "AppleSmartBattery"])?;
+    parse_battery_temp_c(&out)
 }
 
 fn read_ioaccelerator_gpu_load() -> Option<f64> {
@@ -659,25 +677,32 @@ fn execute_audio_cmd(
 
     let mut err: Option<String> = None;
 
-    if let Some(out_id) = output_id.filter(|s| !s.is_empty()) {
+    if let Some(out_id) = output_id.filter(|s| !s.is_empty() && !s.starts_with('-')) {
         if let Some(bin) = switch_audio {
-            match Command::new(bin)
-                .args(["-t", "output", "-s", &out_id])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output()
-            {
-                Ok(o) if o.status.success() => {}
-                Ok(o) => {
-                    let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                    err = Some(if msg.is_empty() {
-                        format!("SwitchAudioSource failed for '{out_id}'")
-                    } else {
-                        msg
-                    });
+            let valid_out = run_stdout(bin, &["-a", "-t", "output"])
+                .map(|raw| raw.lines().any(|l| l.trim() == out_id))
+                .unwrap_or(false);
+            if !valid_out {
+                err = Some(format!("unknown audio output '{out_id}'"));
+            } else {
+                match Command::new(bin)
+                    .args(["-t", "output", "-s", &out_id])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .output()
+                {
+                    Ok(o) if o.status.success() => {}
+                    Ok(o) => {
+                        let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        err = Some(if msg.is_empty() {
+                            format!("SwitchAudioSource failed for '{out_id}'")
+                        } else {
+                            msg
+                        });
+                    }
+                    Err(e) => err = Some(format!("SwitchAudioSource failed: {e}")),
                 }
-                Err(e) => err = Some(format!("SwitchAudioSource failed: {e}")),
             }
         } else if out_id != "default" {
             err = Some("SwitchAudioSource not installed".to_string());
@@ -1416,10 +1441,26 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
     SHUTDOWN.store(true, Ordering::SeqCst);
 }
 
+pub fn local_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let s = std::str::from_utf8(&buf[..nul]).ok()?.trim();
+    let base = s.strip_suffix(".local").unwrap_or(s);
+    if base.is_empty() || !base.is_ascii() {
+        None
+    } else {
+        Some(base.to_string())
+    }
+}
+
 pub fn run_main_loop(
     port: u16,
     lan_url_fn: fn(u16) -> String,
-    auth_token: Option<String>,
+    auth: Arc<crate::AuthManager>,
     open_on_start: bool,
 ) {
     SHUTDOWN.store(false, Ordering::SeqCst);
@@ -1439,8 +1480,8 @@ pub fn run_main_loop(
     println!("Sensr running:");
     println!("  Local: {local_url}");
     println!("  LAN:   {lan_url}");
-    if let Some(tok) = &auth_token {
-        println!("  Pair:  {lan_url}/?token={tok}");
+    if let Some((code, ttl)) = auth.mint_pair_code() {
+        println!("  Pair:  {lan_url}/?pair={code} (single-use, {}m)", ttl / 60);
     } else {
         println!("  Auth:  disabled (--no-auth)");
     }
@@ -1460,23 +1501,39 @@ pub fn run_main_loop(
 pub fn system_power_action(action: &str) -> Result<(), String> {
     match action {
         "lock" => {
-            let status = Command::new("pmset")
-                .arg("displaysleepnow")
+            // Actually lock the macOS session (unlike `pmset displaysleepnow` which only sleeps display)
+            let cg = "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession";
+            if Path::new(cg).is_file()
+                && Command::new(cg)
+                    .arg("-suspend")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            {
+                return Ok(());
+            }
+            let status = Command::new("osascript")
+                .args([
+                    "-e",
+                    "tell application \"System Events\" to keystroke \"q\" using {control down, command down}",
+                ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
-                .map_err(|e| format!("pmset failed: {e}"))?;
+                .map_err(|e| format!("lock failed: {e}"))?;
             if status.success() {
                 Ok(())
             } else {
-                Err("pmset displaysleepnow failed".to_string())
+                Err("macOS screen lock failed (check Accessibility permission)".to_string())
             }
         }
         "monitor_off" => {
-            let _ = thread::Builder::new()
+            thread::Builder::new()
                 .name("mon-off".into())
-                .stack_size(64 * 1024)
                 .spawn(|| {
                     thread::sleep(Duration::from_millis(150));
                     let _ = Command::new("pmset")
@@ -1485,13 +1542,13 @@ pub fn system_power_action(action: &str) -> Result<(), String> {
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .status();
-                });
+                })
+                .map_err(|e| format!("monitor_off spawn failed: {e}"))?;
             Ok(())
         }
         "sleep" => {
-            let _ = thread::Builder::new()
+            thread::Builder::new()
                 .name("sys-sleep".into())
-                .stack_size(64 * 1024)
                 .spawn(|| {
                     thread::sleep(Duration::from_millis(150));
                     let _ = Command::new("pmset")
@@ -1500,7 +1557,8 @@ pub fn system_power_action(action: &str) -> Result<(), String> {
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .status();
-                });
+                })
+                .map_err(|e| format!("sleep spawn failed: {e}"))?;
             Ok(())
         }
         _ => Err(format!("unknown action: {action}")),
@@ -1523,7 +1581,10 @@ pub fn detect_lan_ip() -> String {
                 continue;
             }
             let flags = ifa.ifa_flags;
-            if (flags & (libc::IFF_UP as u32)) == 0 || (flags & (libc::IFF_LOOPBACK as u32)) != 0 {
+            if (flags & (libc::IFF_UP as u32)) == 0
+                || (flags & (libc::IFF_RUNNING as u32)) == 0
+                || (flags & (libc::IFF_LOOPBACK as u32)) != 0
+            {
                 continue;
             }
 
@@ -1611,8 +1672,6 @@ pub fn process_memory_mb() -> (f64, f64) {
     }
     (0.0, 0.0)
 }
-
-pub fn trim_working_set() {}
 
 // --- 18. Local Time Helpers ---
 
@@ -1757,5 +1816,35 @@ pub fn manage_autostart(enable: bool) -> Result<(), String> {
                 .map_err(|e| format!("failed to remove LaunchAgent plist: {e}"))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_battery_temp_deci_and_centi_kelvin_and_tree_prefix() {
+        let deci = "|   \"Temperature\" = 3052\n";
+        let c = parse_battery_temp_c(deci).expect("deci-Kelvin");
+        assert!((c - 32.05).abs() < 0.1, "got {c}");
+
+        let centi = "    \"Temperature\" = 30520\n";
+        let c2 = parse_battery_temp_c(centi).expect("centi-Kelvin");
+        assert!((c2 - 32.05).abs() < 0.1, "got {c2}");
+
+        let virt = "  | \"VirtualTemperature\" = 3450\n";
+        let c3 = parse_battery_temp_c(virt).expect("VirtualTemperature");
+        assert!((c3 - 34.5).abs() < 0.01, "got {c3}");
+    }
+
+    #[test]
+    fn parses_floats_and_runtime_macos_smoke() {
+        assert_eq!(parse_first_float("CPU die temperature: 52.4 C"), Some(52.4));
+        assert_eq!(parse_first_float("no numbers here"), None);
+        assert_eq!(today_ymd_string().len(), 10);
+        assert!(local_ymd_hms_to_unix_ms(2025, 6, 15, 12, 0, 0).is_some());
+        assert!(get_ram_stats().total_gb > 0.0);
+        assert!(!detect_lan_ip().is_empty());
     }
 }

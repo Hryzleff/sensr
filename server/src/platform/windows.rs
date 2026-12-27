@@ -2,6 +2,7 @@ use std::env;
 use std::fs;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use windows::Win32::Foundation::{CloseHandle, ERROR_BUFFER_OVERFLOW, HANDLE, LPARAM, WPARAM};
@@ -66,9 +67,12 @@ unsafe extern "system" {
         ppsmem_counters: *mut ProcessMemoryCountersEx,
         cb: u32,
     ) -> i32;
-    fn SetProcessWorkingSetSize(process: isize, min_ws: usize, max_ws: usize) -> i32;
     fn SystemTimeToFileTime(st: *const SystemTimeWin, ft: *mut FileTimeWin) -> i32;
-    fn LocalFileTimeToFileTime(local_ft: *const FileTimeWin, utc_ft: *mut FileTimeWin) -> i32;
+    fn TzSpecificLocalTimeToSystemTime(
+        lp_time_zone_information: *const core::ffi::c_void,
+        lp_local_time: *const SystemTimeWin,
+        lp_universal_time: *mut SystemTimeWin,
+    ) -> i32;
     fn GetLocalTime(st: *mut SystemTimeWin);
 }
 
@@ -98,15 +102,21 @@ pub fn trigger_elevated_relaunch(open_on_start: bool) {
 pub fn run_main_loop(
     port: u16,
     lan_url_fn: fn(u16) -> String,
-    auth_token: Option<String>,
+    auth: Arc<crate::AuthManager>,
     open_on_start: bool,
 ) {
-    crate::tray::run_tray_loop(port, lan_url_fn, auth_token, open_on_start);
+    crate::tray::run_tray_loop(port, lan_url_fn, auth, open_on_start);
 }
 
 pub fn manage_autostart(enable: bool) -> Result<(), String> {
-    crate::tray::set_autostart(enable);
-    Ok(())
+    crate::tray::set_autostart(enable)
+}
+
+pub fn local_hostname() -> Option<String> {
+    env::var("COMPUTERNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.is_ascii())
 }
 
 pub fn system_power_action(action: &str) -> Result<(), String> {
@@ -116,9 +126,8 @@ pub fn system_power_action(action: &str) -> Result<(), String> {
             Ok(())
         }
         "monitor_off" => {
-            let _ = thread::Builder::new()
+            thread::Builder::new()
                 .name("mon-off".into())
-                .stack_size(64 * 1024)
                 .spawn(|| {
                     thread::sleep(Duration::from_millis(150));
                     unsafe {
@@ -129,19 +138,20 @@ pub fn system_power_action(action: &str) -> Result<(), String> {
                             LPARAM(2),
                         );
                     }
-                });
+                })
+                .map_err(|e| format!("monitor_off spawn failed: {e}"))?;
             Ok(())
         }
         "sleep" => {
-            let _ = thread::Builder::new()
+            thread::Builder::new()
                 .name("sys-sleep".into())
-                .stack_size(64 * 1024)
                 .spawn(|| {
                     thread::sleep(Duration::from_millis(150));
                     unsafe {
                         let _ = SetSuspendState(0, 0, 0);
                     }
-                });
+                })
+                .map_err(|e| format!("sleep spawn failed: {e}"))?;
             Ok(())
         }
         _ => Err(format!("unknown action: {action}")),
@@ -169,12 +179,6 @@ pub fn today_ymd_string() -> String {
     let mut st = unsafe { std::mem::zeroed::<SystemTimeWin>() };
     unsafe { GetLocalTime(&mut st) };
     format!("{:04}-{:02}-{:02}", st.year, st.month, st.day)
-}
-
-pub fn trim_working_set() {
-    unsafe {
-        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
-    }
 }
 
 pub fn process_memory_mb() -> (f64, f64) {
@@ -208,13 +212,13 @@ pub fn local_ymd_hms_to_unix_ms(
         second: sec,
         milliseconds: 0,
     };
-    let mut local_ft = FileTimeWin { low: 0, high: 0 };
+    let mut utc_st = unsafe { std::mem::zeroed::<SystemTimeWin>() };
     let mut utc_ft = FileTimeWin { low: 0, high: 0 };
     unsafe {
-        if SystemTimeToFileTime(&st, &mut local_ft) == 0 {
+        if TzSpecificLocalTimeToSystemTime(std::ptr::null(), &st, &mut utc_st) == 0 {
             return None;
         }
-        if LocalFileTimeToFileTime(&local_ft, &mut utc_ft) == 0 {
+        if SystemTimeToFileTime(&utc_st, &mut utc_ft) == 0 {
             return None;
         }
     }
@@ -234,7 +238,8 @@ pub fn detect_lan_ip() -> String {
     let mut best: Option<(u8, String)> = None;
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut buf_len: u32 = 16 * 1024;
-    let mut buf = vec![0u8; buf_len as usize];
+    // Use Vec<u64> so buffer is guaranteed 8-byte aligned for IP_ADAPTER_ADDRESSES_LH
+    let mut buf = vec![0u64; (buf_len as usize).div_ceil(8)];
 
     let mut rc = unsafe {
         GetAdaptersAddresses(
@@ -246,7 +251,7 @@ pub fn detect_lan_ip() -> String {
         )
     };
     if rc == ERROR_BUFFER_OVERFLOW.0 {
-        buf.resize(buf_len as usize, 0);
+        buf.resize((buf_len as usize).div_ceil(8), 0);
         rc = unsafe {
             GetAdaptersAddresses(
                 AF_INET.0 as u32,
@@ -309,10 +314,15 @@ pub fn detect_lan_ip() -> String {
             while !ua.is_null() {
                 let u = unsafe { &*ua };
                 ua = u.Next;
-                if u.Address.lpSockaddr.is_null() {
+                if u.Address.lpSockaddr.is_null()
+                    || (u.Address.iSockaddrLength as usize) < std::mem::size_of::<SOCKADDR_IN>()
+                {
                     continue;
                 }
                 let sa = unsafe { &*(u.Address.lpSockaddr as *const SOCKADDR_IN) };
+                if sa.sin_family != AF_INET {
+                    continue;
+                }
                 let octets = unsafe { sa.sin_addr.S_un.S_un_b };
                 let (a, b, c, d) = (octets.s_b1, octets.s_b2, octets.s_b3, octets.s_b4);
                 // Skip loopback (127.x) and link-local APIPA (169.254.x)

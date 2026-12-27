@@ -547,7 +547,10 @@ function setConfigState(next: PanelConfig) {
 function postLayoutToServer(config: PanelConfig) {
   void fetch("/api/layout", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Sensr-Requested": "1",
+    },
     body: JSON.stringify(config),
   }).catch(() => {})
 }
@@ -557,7 +560,7 @@ function commitConfig(next: PanelConfig, syncServer = true) {
   setConfigState(next)
   savePanelConfig(next)
   if (changed) emitLayout()
-  if (syncServer) postLayoutToServer(next)
+  if (syncServer && changed) postLayoutToServer(next)
 }
 
 function nextUniquePageId(pages: PanelPage[]): string {

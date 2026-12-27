@@ -1,5 +1,5 @@
 import * as React from "react"
-import { CheckIcon, CopyIcon } from "lucide-react"
+import { CheckIcon, CopyIcon, RefreshCwIcon, ShieldOffIcon } from "lucide-react"
 import { encode } from "uqr"
 
 import { Button } from "@/components/ui/button"
@@ -10,17 +10,99 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+import { Skeleton } from "@/components/ui/skeleton"
 
 interface QrDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   url: string
-  pairUrl?: string
+  healthLoaded?: boolean
+  isLocalHost?: boolean
+  authEnabled?: boolean
 }
 
-export function QrDialog({ open, onOpenChange, url, pairUrl }: QrDialogProps) {
+function copyTextFallback(text: string): boolean {
+  try {
+    const ta = document.createElement("textarea")
+    ta.value = text
+    ta.style.position = "fixed"
+    ta.style.opacity = "0"
+    document.body.appendChild(ta)
+    ta.focus()
+    ta.select()
+    const ok = document.execCommand("copy")
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+export function QrDialog({
+  open,
+  onOpenChange,
+  url,
+  healthLoaded = true,
+  isLocalHost = false,
+  authEnabled = true,
+}: QrDialogProps) {
   const [copied, setCopied] = React.useState(false)
-  const targetUrl = pairUrl || url || window.location.origin
+  const [pairUrl, setPairUrl] = React.useState<string | null>(null)
+  const [displayUrl, setDisplayUrl] = React.useState<string>(url)
+  const [minting, setMinting] = React.useState(false)
+  const [revoking, setRevoking] = React.useState(false)
+  const [revokedNotice, setRevokedNotice] = React.useState(false)
+
+  const mintPairCode = React.useCallback(async () => {
+    if (!isLocalHost || !authEnabled) {
+      setPairUrl(null)
+      setDisplayUrl(url)
+      return
+    }
+    setMinting(true)
+    try {
+      const res = await fetch("/api/pair-code", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Sensr-Requested": "1",
+        },
+        body: "{}",
+      })
+      if (res.ok) {
+        const data = (await res.json()) as {
+          ok?: boolean
+          lanUrl?: string
+          pairUrl?: string
+        }
+        if (data.lanUrl) setDisplayUrl(data.lanUrl)
+        setPairUrl(data.pairUrl ?? null)
+      }
+    } catch {
+      // ignore network error; fallback to clean LAN url
+    } finally {
+      setMinting(false)
+    }
+  }, [isLocalHost, authEnabled, url])
+
+  React.useEffect(() => {
+    setDisplayUrl(url)
+  }, [url])
+
+  React.useEffect(() => {
+    if (!open) {
+      setPairUrl(null)
+      setRevokedNotice(false)
+      return
+    }
+    if (healthLoaded && isLocalHost && authEnabled) {
+      void mintPairCode()
+    }
+  }, [open, healthLoaded, isLocalHost, authEnabled, mintPairCode])
+
+  const shownUrl = displayUrl || url || window.location.origin
+  const targetUrl = pairUrl || shownUrl
+  const loadingQr = !healthLoaded || (isLocalHost && authEnabled && minting && !pairUrl)
 
   const qr = React.useMemo(() => {
     const res = encode(targetUrl, { ecc: "M", border: 2 })
@@ -35,49 +117,87 @@ export function QrDialog({ open, onOpenChange, url, pairUrl }: QrDialogProps) {
   }, [targetUrl])
 
   const copyUrl = async () => {
+    let ok = false
     try {
-      await navigator.clipboard.writeText(targetUrl)
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(targetUrl)
+        ok = true
+      }
+    } catch {
+      ok = false
+    }
+    if (!ok) {
+      ok = copyTextFallback(targetUrl)
+    }
+    if (ok) {
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1800)
-    } catch {
-      // ignore clipboard errors on insecure HTTP
     }
   }
+
+  const handleRevoke = async () => {
+    if (!isLocalHost || revoking) return
+    setRevoking(true)
+    try {
+      const res = await fetch("/api/auth/rotate", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Sensr-Requested": "1",
+        },
+        body: "{}",
+      })
+      if (res.ok) {
+        setRevokedNotice(true)
+        await mintPairCode()
+        window.setTimeout(() => setRevokedNotice(false), 3000)
+      }
+    } finally {
+      setRevoking(false)
+    }
+  }
+
+  const description = !authEnabled
+    ? "Scan on the same Wi-Fi network"
+    : isLocalHost
+      ? "One-time 5-minute pairing code — scan on the same Wi-Fi"
+      : "Open QR on the host PC to pair additional devices"
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-xs">
         <DialogHeader>
           <DialogTitle>Open on tablet or phone</DialogTitle>
-          <DialogDescription>
-            {pairUrl
-              ? "Scan on the same Wi-Fi — pairs automatically"
-              : "Scan on the same Wi-Fi network"}
-          </DialogDescription>
+          <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
 
         <div className="flex flex-col items-center gap-3.5 pt-1">
           <div className="overflow-hidden rounded-2xl border bg-white p-3 shadow-sm">
-            <svg
-              viewBox={`0 0 ${qr.size} ${qr.size}`}
-              className="size-48"
-              shapeRendering="crispEdges"
-              role="img"
-              aria-label={`QR code for ${url}`}
-            >
-              <rect width={qr.size} height={qr.size} fill="#ffffff" />
-              <path d={qr.d} fill="#09090b" />
-            </svg>
+            {loadingQr ? (
+              <Skeleton className="size-48 rounded-lg bg-zinc-200" />
+            ) : (
+              <svg
+                viewBox={`0 0 ${qr.size} ${qr.size}`}
+                className="size-48"
+                shapeRendering="crispEdges"
+                role="img"
+                aria-label={`QR code for ${shownUrl}`}
+              >
+                <rect width={qr.size} height={qr.size} fill="#ffffff" />
+                <path d={qr.d} fill="#09090b" />
+              </svg>
+            )}
           </div>
 
           <div className="flex w-full items-center gap-1.5 rounded-lg border bg-muted/40 px-2.5 py-1.5">
             <span className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">
-              {url}
+              {loadingQr ? "Detecting LAN IP..." : shownUrl}
             </span>
             <Button
               variant="secondary"
               size="xs"
               className="shrink-0"
+              disabled={loadingQr}
               onClick={() => void copyUrl()}
             >
               {copied ? (
@@ -93,6 +213,30 @@ export function QrDialog({ open, onOpenChange, url, pairUrl }: QrDialogProps) {
               )}
             </Button>
           </div>
+
+          {isLocalHost && authEnabled && (
+            <div className="flex w-full items-center justify-between gap-2 pt-0.5">
+              <Button
+                variant="ghost"
+                size="xs"
+                disabled={minting || revoking}
+                onClick={() => void mintPairCode()}
+              >
+                <RefreshCwIcon data-icon="inline-start" className={minting ? "animate-spin" : ""} />
+                New code
+              </Button>
+              <Button
+                variant="ghost"
+                size="xs"
+                className="text-muted-foreground hover:text-destructive"
+                disabled={revoking}
+                onClick={() => void handleRevoke()}
+              >
+                <ShieldOffIcon data-icon="inline-start" />
+                {revokedNotice ? "Devices revoked" : "Revoke devices"}
+              </Button>
+            </div>
+          )}
         </div>
       </DialogContent>
     </Dialog>

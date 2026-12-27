@@ -188,15 +188,31 @@ function ThermalBadge({
   )
 }
 
+function safeGetStorage(key: string): string | null {
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function safeSetStorage(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value)
+  } catch {
+    // ignore storage errors in restricted WebViews
+  }
+}
+
 export default function App() {
   const [theme, setTheme] = React.useState<ThemeMode>(() => {
-    const saved = (localStorage.getItem("sensr-theme") ??
-      localStorage.getItem("sysmon-theme")) as ThemeMode | null
+    const saved = (safeGetStorage("sensr-theme") ??
+      safeGetStorage("sysmon-theme")) as ThemeMode | null
     return saved === "light" || saved === "dark" || saved === "oled" ? saved : "dark"
   })
   const [viewMode, setViewMode] = React.useState<ViewMode>(() => {
-    const saved = (localStorage.getItem("sensr-view") ??
-      localStorage.getItem("sysmon-view")) as ViewMode | null
+    const saved = (safeGetStorage("sensr-view") ??
+      safeGetStorage("sysmon-view")) as ViewMode | null
     return saved === "panel" || saved === "full" ? saved : "panel"
   })
   const [qrOpen, setQrOpen] = React.useState(() => {
@@ -220,6 +236,7 @@ export default function App() {
   const [historyLoading, setHistoryLoading] = React.useState(false)
   const [connected, setConnected] = React.useState(false)
   const [streamError, setStreamError] = React.useState<string | null>(null)
+  const [authExpired, setAuthExpired] = React.useState(false)
   const [health, setHealth] = React.useState<HealthResponse | null>(null)
 
   const lastRtssAppRef = React.useRef<string>("")
@@ -234,12 +251,29 @@ export default function App() {
     root.classList.remove("dark", "oled")
     if (theme === "dark") root.classList.add("dark")
     if (theme === "oled") root.classList.add("dark", "oled")
-    localStorage.setItem("sensr-theme", theme)
+    safeSetStorage("sensr-theme", theme)
   }, [theme])
 
   React.useEffect(() => {
-    localStorage.setItem("sensr-view", viewMode)
+    safeSetStorage("sensr-view", viewMode)
   }, [viewMode])
+
+  const fetchHealth = React.useCallback(async () => {
+    try {
+      const res = await fetch("/api/health")
+      if (res.status === 401) {
+        setAuthExpired(true)
+        setConnected(false)
+        return
+      }
+      if (res.ok) {
+        setAuthExpired(false)
+        setHealth((await res.json()) as HealthResponse)
+      }
+    } catch {
+      // ignore transient network errors
+    }
+  }, [])
 
   const cycleTheme = React.useCallback(() => {
     setTheme((prev) => (prev === "dark" ? "oled" : prev === "oled" ? "light" : "dark"))
@@ -247,7 +281,7 @@ export default function App() {
 
   // Real-time SSE stream (1s)
   React.useEffect(() => {
-    if (paused) {
+    if (paused || authExpired) {
       setConnected(false)
       return
     }
@@ -277,6 +311,7 @@ export default function App() {
         }
         setConnected(true)
         setStreamError(null)
+        void fetchHealth()
       } catch {
         // ignore
       }
@@ -373,15 +408,24 @@ export default function App() {
       }
     })
 
-    es.onerror = () => setConnected(false)
+    es.onerror = () => {
+      setConnected(false)
+      if (es.readyState === EventSource.CLOSED) {
+        void fetchHealth()
+      }
+    }
     return () => es.close()
-  }, [paused])
+  }, [paused, authExpired, fetchHealth])
 
   const loadHistory = React.useCallback(async (targetRange: RangeKey) => {
     if (targetRange === "live") return
     setHistoryLoading(true)
     try {
       const res = await fetch(`/api/history?range=${targetRange}`)
+      if (res.status === 401) {
+        setAuthExpired(true)
+        return
+      }
       if (res.ok) setHistory((await res.json()) as HistoryResponse)
     } finally {
       setHistoryLoading(false)
@@ -393,18 +437,10 @@ export default function App() {
   }, [range, loadHistory])
 
   React.useEffect(() => {
-    const fetchHealth = async () => {
-      try {
-        const res = await fetch("/api/health")
-        if (res.ok) setHealth((await res.json()) as HealthResponse)
-      } catch {
-        // ignore
-      }
-    }
     void fetchHealth()
-    const id = setInterval(fetchHealth, 15000)
+    const id = setInterval(() => void fetchHealth(), 15000)
     return () => clearInterval(id)
-  }, [])
+  }, [fetchHealth])
 
   const handleSwitchToFull = React.useCallback(() => {
     setViewMode("full")
@@ -412,7 +448,10 @@ export default function App() {
 
   const handleElevate = React.useCallback(async () => {
     try {
-      await fetch("/api/elevate", { method: "POST" })
+      await fetch("/api/elevate", {
+        method: "POST",
+        headers: { "X-Sensr-Requested": "1" },
+      })
     } catch {
       // process restarts with UAC
     }
@@ -423,9 +462,16 @@ export default function App() {
       try {
         const res = await fetch("/api/action", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "X-Sensr-Requested": "1",
+          },
           body: JSON.stringify(scene ? { action, scene } : { action }),
         })
+        if (res.status === 401) {
+          setAuthExpired(true)
+          return
+        }
         if (res.ok) {
           const body = (await res.json()) as { ok?: boolean; obs?: ObsState }
           if (body.obs) {
@@ -464,9 +510,16 @@ export default function App() {
       try {
         const res = await fetch("/api/control/media", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "X-Sensr-Requested": "1",
+          },
           body: JSON.stringify(sourceId ? { action, sourceId } : { action }),
         })
+        if (res.status === 401) {
+          setAuthExpired(true)
+          return
+        }
         if (res.ok) {
           const body = (await res.json()) as { media?: MediaState }
           if (body.media) {
@@ -491,20 +544,30 @@ export default function App() {
         if (!nextEntry) break
         const [key, payload] = nextEntry
         audioQueueRef.current.delete(key)
-        const res = await fetch("/api/control/audio", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        })
-        if (res.ok) {
-          const body = (await res.json()) as { audio?: AudioState }
-          if (body.audio && audioQueueRef.current.size === 0) {
-            deckStore.setAudio(body.audio)
+        try {
+          const res = await fetch("/api/control/audio", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Sensr-Requested": "1",
+            },
+            body: JSON.stringify(payload),
+          })
+          if (res.status === 401) {
+            setAuthExpired(true)
+            audioQueueRef.current.clear()
+            break
           }
+          if (res.ok) {
+            const body = (await res.json()) as { audio?: AudioState }
+            if (body.audio && audioQueueRef.current.size === 0) {
+              deckStore.setAudio(body.audio)
+            }
+          }
+        } catch {
+          // Continue draining remaining targets so audioQueueRef never stays stuck non-empty
         }
       }
-    } catch {
-      // ignore
     } finally {
       audioInFlightRef.current = false
       optimisticAudioUntilRef.current = Date.now() + 250
@@ -612,6 +675,30 @@ export default function App() {
     window.location.hostname === "[::1]"
   const elevateHandler = isLocalHost ? () => void handleElevate() : undefined
 
+  if (authExpired) {
+    return (
+      <div className="flex min-h-dvh items-center justify-center bg-background p-6 text-foreground">
+        <Card className="w-full max-w-sm">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <ShieldIcon className="size-4 text-thermal-warm" />
+              Session expired
+            </CardTitle>
+            <CardDescription>
+              This device is no longer paired with Sensr. Scan the QR code from the host PC to
+              re-pair.
+            </CardDescription>
+          </CardHeader>
+          <CardFooter>
+            <Button className="w-full" onClick={() => window.location.reload()}>
+              Reload &amp; Pair
+            </Button>
+          </CardFooter>
+        </Card>
+      </div>
+    )
+  }
+
   if (viewMode === "panel") {
     return (
       <>
@@ -634,7 +721,14 @@ export default function App() {
           onAudioChange={handleAudioChange}
           onSystemAction={handleSystemAction}
         />
-        <QrDialog open={qrOpen} onOpenChange={setQrOpen} url={lanUrl} pairUrl={health?.pairUrl} />
+        <QrDialog
+          open={qrOpen}
+          onOpenChange={setQrOpen}
+          url={lanUrl}
+          healthLoaded={health !== null}
+          isLocalHost={isLocalHost}
+          authEnabled={health?.authEnabled ?? true}
+        />
       </>
     )
   }
@@ -658,7 +752,14 @@ export default function App() {
         onRefresh={() => void loadHistory(range)}
         health={health}
       />
-      <QrDialog open={qrOpen} onOpenChange={setQrOpen} url={lanUrl} pairUrl={health?.pairUrl} />
+      <QrDialog
+        open={qrOpen}
+        onOpenChange={setQrOpen}
+        url={lanUrl}
+        healthLoaded={health !== null}
+        isLocalHost={isLocalHost}
+        authEnabled={health?.authEnabled ?? true}
+      />
 
       <div className="mx-auto flex max-w-7xl flex-col gap-5 px-4 py-5 sm:px-6 lg:px-8">
         {/* Active Thermal Alerts */}

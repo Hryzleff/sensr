@@ -22,19 +22,19 @@ include!(concat!(env!("OUT_DIR"), "/embedded_dist.rs"));
 use actions::{execute_system_action, ObsHub, ObsState};
 use ai_sessions::{AiSession, AiSessionScanner};
 use platform::{
-    detect_lan_ip, get_foreground_app, get_ram_stats, local_ymd_hms_to_unix_ms, now_unix_ms,
-    process_memory_mb, round1, today_ymd_string, trim_working_set, AudioHub, AudioState,
-    DiskVolume, MediaHub, MediaState, ProbeManager, ProcEntry, ProcessMonitor, RamStats, RtssInfo,
-    RtssReader, SpikeEvent, SpikeTracker, VolumeCache,
+    detect_lan_ip, get_foreground_app, get_ram_stats, local_hostname, local_ymd_hms_to_unix_ms,
+    now_unix_ms, process_memory_mb, round1, today_ymd_string, AudioHub, AudioState, DiskVolume,
+    MediaHub, MediaState, ProbeManager, ProcEntry, ProcessMonitor, RamStats, RtssInfo, RtssReader,
+    SpikeEvent, SpikeTracker, VolumeCache,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -42,7 +42,14 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 const HOST: &str = "0.0.0.0";
 const DEFAULT_PORT: u16 = 3845;
 const MAX_LIVE_POINTS: usize = 300;
-const MAX_CONCURRENT_CONNS: usize = 64;
+const MAX_SSE_RING_EVENTS: usize = 32;
+const MAX_LOOPBACK_CONNS: usize = 32;
+const MAX_LAN_CONNS: usize = 32;
+const MAX_LAN_CONNS_PER_IP: usize = 8;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 64 * 1024;
+const PAIR_CODE_TTL_SECS: u64 = 300;
+const MAX_PENDING_PAIR_CODES: usize = 8;
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
@@ -228,8 +235,6 @@ struct HealthResponse {
     lan_url: String,
     port: u16,
     auth_enabled: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pair_url: Option<String>,
 }
 
 pub fn current_lan_url(port: u16) -> String {
@@ -841,8 +846,7 @@ fn append_history_point(history_dir: &Path, pt: &ChartPoint) {
     );
 }
 
-fn parse_csv_file(path: &Path, cache: &mut CsvCache) -> Vec<ChartPoint> {
-    cache.last_used = Instant::now();
+fn parse_csv_file_unlocked(path: &Path, cache: &Mutex<CsvCache>) -> Vec<ChartPoint> {
     let Ok(meta) = fs::metadata(path) else {
         return Vec::new();
     };
@@ -854,9 +858,13 @@ fn parse_csv_file(path: &Path, cache: &mut CsvCache) -> Vec<ChartPoint> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    if let Some(c) = cache.entries.get(path) {
-        if c.mtime_secs == mtime_secs && c.size == size {
-            return c.rows.clone();
+    {
+        let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        c.last_used = Instant::now();
+        if let Some(hit) = c.entries.get(path) {
+            if hit.mtime_secs == mtime_secs && hit.size == size {
+                return hit.rows.clone();
+            }
         }
     }
 
@@ -899,17 +907,21 @@ fn parse_csv_file(path: &Path, cache: &mut CsvCache) -> Vec<ChartPoint> {
         line.clear();
     }
 
-    if cache.entries.len() >= 2 {
-        cache.entries.clear();
+    {
+        let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        c.last_used = Instant::now();
+        if c.entries.len() >= 32 {
+            c.entries.clear();
+        }
+        c.entries.insert(
+            path.to_path_buf(),
+            CachedCsv {
+                mtime_secs,
+                size,
+                rows: rows.clone(),
+            },
+        );
     }
-    cache.entries.insert(
-        path.to_path_buf(),
-        CachedCsv {
-            mtime_secs,
-            size,
-            rows: rows.clone(),
-        },
-    );
     rows
 }
 
@@ -992,7 +1004,7 @@ fn parse_filename_date_end_ms(name: &str) -> Option<i64> {
     local_ymd_hms_to_unix_ms(year, month, day, 23, 59, 59).map(|ms| ms + 86_400_000)
 }
 
-fn get_history(range_key: &str, history_dir: &Path, cache: &mut CsvCache) -> HistoryResponse {
+fn get_history(range_key: &str, history_dir: &Path, cache: &Mutex<CsvCache>) -> HistoryResponse {
     let span_ms: i64 = match range_key {
         "1h" => 3_600_000,
         "7d" => 7 * 86_400_000,
@@ -1026,7 +1038,7 @@ fn get_history(range_key: &str, history_dir: &Path, cache: &mut CsvCache) -> His
             }
         }
         used_files += 1;
-        for row in parse_csv_file(&p, cache) {
+        for row in parse_csv_file_unlocked(&p, cache) {
             if row.ts >= cutoff {
                 matching.push(row);
             }
@@ -1063,7 +1075,17 @@ struct LiveState {
     last_snapshot: Option<Snapshot>,
     last_error: Option<String>,
     buffer: VecDeque<ChartPoint>,
-    last_event_frame: Option<String>,
+    events: VecDeque<(u64, Arc<String>)>,
+}
+
+impl LiveState {
+    fn push_event(&mut self, frame: String) {
+        self.seq += 1;
+        self.events.push_back((self.seq, Arc::new(frame)));
+        while self.events.len() > MAX_SSE_RING_EVENTS {
+            self.events.pop_front();
+        }
+    }
 }
 
 struct CachedProcs {
@@ -1075,7 +1097,9 @@ struct AppState {
     started_at: Instant,
     port: u16,
     elevated: bool,
-    auth_token: Option<String>,
+    elevating_in_flight: AtomicBool,
+    local_host: Option<String>,
+    auth: Arc<AuthManager>,
     dist_override: Option<PathBuf>,
     history_dir: PathBuf,
     layout_path: PathBuf,
@@ -1117,11 +1141,21 @@ fn load_saved_layout(path: &Path) -> Option<String> {
     }
 }
 
+fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, content)?;
+    if fs::rename(&tmp, path).is_err() {
+        // Windows rename onto existing file can fail if target exists; fall back safely
+        let _ = fs::remove_file(path);
+        fs::rename(&tmp, path)?;
+    }
+    Ok(())
+}
+
 fn broadcast_layout(state: &AppState, layout_json: &str) {
     let frame = format!("event: layout\ndata: {layout_json}\n\n");
-    let mut guard = state.live.lock().unwrap();
-    guard.seq += 1;
-    guard.last_event_frame = Some(frame);
+    let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
+    guard.push_event(frame);
     state.cond.notify_all();
 }
 
@@ -1130,12 +1164,11 @@ fn broadcast_audio(state: &AppState, audio: &AudioState) {
         "event: audio\ndata: {}\n\n",
         serde_json::to_string(audio).unwrap_or_default()
     );
-    let mut guard = state.live.lock().unwrap();
+    let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ref mut snap) = guard.last_snapshot {
         snap.audio = audio.clone();
     }
-    guard.seq += 1;
-    guard.last_event_frame = Some(frame);
+    guard.push_event(frame);
     state.cond.notify_all();
 }
 
@@ -1144,12 +1177,11 @@ fn broadcast_media(state: &AppState, media: &MediaState) {
         "event: media\ndata: {}\n\n",
         serde_json::to_string(media).unwrap_or_default()
     );
-    let mut guard = state.live.lock().unwrap();
+    let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ref mut snap) = guard.last_snapshot {
         snap.media = media.clone();
     }
-    guard.seq += 1;
-    guard.last_event_frame = Some(frame);
+    guard.push_event(frame);
     state.cond.notify_all();
 }
 
@@ -1158,17 +1190,16 @@ fn broadcast_obs(state: &AppState, obs: &ObsState) {
         "event: obs\ndata: {}\n\n",
         serde_json::to_string(obs).unwrap_or_default()
     );
-    let mut guard = state.live.lock().unwrap();
+    let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ref mut snap) = guard.last_snapshot {
         snap.obs = obs.clone();
     }
-    guard.seq += 1;
-    guard.last_event_frame = Some(frame);
+    guard.push_event(frame);
     state.cond.notify_all();
 }
 
 fn collect_full_snapshot(state: &AppState) -> Result<Snapshot, String> {
-    let reading = state.probe.lock().unwrap().poll()?;
+    let reading = state.probe.lock().unwrap_or_else(|e| e.into_inner()).poll()?;
     let flat: Vec<FlatSensor> = reading
         .sensors
         .into_iter()
@@ -1189,7 +1220,7 @@ fn collect_full_snapshot(state: &AppState) -> Result<Snapshot, String> {
 
     // Sample processes every 2s to cut CPU & allocation overhead in half
     let top_procs = {
-        let mut pm = state.proc_mon.lock().unwrap();
+        let mut pm = state.proc_mon.lock().unwrap_or_else(|e| e.into_inner());
         let stale = pm.1.at.map(|t| t.elapsed().as_secs() >= 2).unwrap_or(true);
         if stale {
             let list = pm.0.sample(25);
@@ -1199,24 +1230,28 @@ fn collect_full_snapshot(state: &AppState) -> Result<Snapshot, String> {
         pm.1.list.clone()
     };
 
-    let volumes = state.vol_cache.lock().unwrap().get();
+    let volumes = state.vol_cache.lock().unwrap_or_else(|e| e.into_inner()).get();
     let audio = state.audio_hub.snapshot();
     let media = state.media_hub.snapshot();
     let foreground_app = get_foreground_app();
     let rtss = state
         .rtss
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .sample(foreground_app.as_deref());
     let obs = state.obs_hub.snapshot();
-    let ai_sessions = state.ai_sessions.lock().unwrap().get(&top_procs);
+    let ai_sessions = state
+        .ai_sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&top_procs);
 
     let cpu_tctl = find_cpu_temp(&flat).and_then(|s| s.value);
     let cpu_pwr = find_cpu_power(&flat).and_then(|s| s.value).map(round1);
     let cpu_load = find_cpu_load(&flat).and_then(|s| s.value).map(round1);
 
     let recent_spikes = {
-        let mut st = state.spikes.lock().unwrap();
+        let mut st = state.spikes.lock().unwrap_or_else(|e| e.into_inner());
         st.update(ts, cpu_tctl, cpu_pwr, cpu_load, &top_procs);
         st.recent(15)
     };
@@ -1239,18 +1274,23 @@ fn collect_full_snapshot(state: &AppState) -> Result<Snapshot, String> {
 fn spawn_poller(state: Arc<AppState>) {
     let _ = thread::Builder::new()
         .name("poller".into())
-        .stack_size(128 * 1024)
         .spawn(move || {
-            let mut ticks_since_trim: u32 = 0;
+            let mut ticks_since_evict: u32 = 0;
             let mut last_history_write = Instant::now() - Duration::from_secs(10);
             loop {
                 let tick_start = Instant::now();
-                let res = collect_full_snapshot(&state);
+                let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    collect_full_snapshot(&state)
+                })) {
+                    Ok(r) => r,
+                    Err(_) => Err("internal sensor collector error".to_string()),
+                };
+
+                let mut history_pt_to_write: Option<ChartPoint> = None;
                 let has_clients;
                 {
-                    let mut guard = state.live.lock().unwrap();
+                    let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
                     has_clients = guard.clients > 0;
-                    guard.seq += 1;
                     match res {
                         Ok(snap) => {
                             let pt = ChartPoint {
@@ -1268,14 +1308,15 @@ fn spawn_poller(state: Arc<AppState>) {
                                 guard.buffer.pop_front();
                             }
                             if last_history_write.elapsed() >= Duration::from_secs(5) {
-                                append_history_point(&state.history_dir, &pt);
+                                history_pt_to_write = Some(pt.clone());
                                 last_history_write = Instant::now();
                             }
                             if has_clients {
                                 let payload =
                                     serde_json::json!({ "snapshot": &snap, "point": &pt });
-                                guard.last_event_frame =
-                                    Some(format!("event: tick\ndata: {payload}\n\n"));
+                                guard.push_event(format!("event: tick\ndata: {payload}\n\n"));
+                            } else {
+                                guard.seq += 1;
                             }
                             guard.last_snapshot = Some(snap);
                             guard.last_error = None;
@@ -1283,8 +1324,9 @@ fn spawn_poller(state: Arc<AppState>) {
                         Err(e) => {
                             if has_clients {
                                 let payload = serde_json::json!({ "ok": false, "error": &e });
-                                guard.last_event_frame =
-                                    Some(format!("event: status\ndata: {payload}\n\n"));
+                                guard.push_event(format!("event: status\ndata: {payload}\n\n"));
+                            } else {
+                                guard.seq += 1;
                             }
                             guard.last_error = Some(e);
                         }
@@ -1292,15 +1334,19 @@ fn spawn_poller(state: Arc<AppState>) {
                     state.cond.notify_all();
                 }
 
-                ticks_since_trim += 1;
-                if ticks_since_trim == 4 || ticks_since_trim >= 60 {
-                    let evicted = state.csv_cache.lock().unwrap().evict_if_idle();
-                    if ticks_since_trim == 4 || evicted || ticks_since_trim >= 120 {
-                        trim_working_set();
-                        if ticks_since_trim >= 120 {
-                            ticks_since_trim = 5;
-                        }
-                    }
+                // Perform disk history append OUTSIDE state.live lock
+                if let Some(pt) = history_pt_to_write {
+                    append_history_point(&state.history_dir, &pt);
+                }
+
+                ticks_since_evict += 1;
+                if ticks_since_evict >= 60 {
+                    state
+                        .csv_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .evict_if_idle();
+                    ticks_since_evict = 0;
                 }
 
                 // 1s cadence when a viewer is connected; 5s background cadence for history logging
@@ -1315,8 +1361,7 @@ fn spawn_poller(state: Arc<AppState>) {
                     if has_clients {
                         thread::sleep(remain);
                     } else {
-                        // Wake immediately if a client connects while sleeping in 5s idle mode
-                        let guard = state.live.lock().unwrap();
+                        let guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
                         if guard.clients == 0 {
                             let _ = state.cond.wait_timeout(guard, remain);
                         }
@@ -1356,7 +1401,6 @@ body{margin:0;min-height:100dvh;display:grid;place-items:center;padding:24px;bac
 main{width:100%;max-width:400px;background:#111114;border:1px solid #27272a;border-radius:16px;padding:24px;box-shadow:0 16px 40px rgba(0,0,0,.45)}
 h1{margin:0 0 8px;font-size:18px;font-weight:600;letter-spacing:-.01em}
 p{margin:0 0 12px;color:#a1a1aa}
-code{background:#18181b;border:1px solid #27272a;border-radius:6px;padding:1px 6px;font-size:12px;color:#e4e4e7}
 details{margin-top:16px;border-top:1px solid #27272a;padding-top:12px}
 summary{cursor:pointer;color:#a1a1aa;font-size:13px;user-select:none}
 form{display:flex;gap:8px;margin-top:10px}
@@ -1368,11 +1412,11 @@ button{background:#fafafa;color:#09090b;border:0;border-radius:8px;padding:8px 1
 <main>
 <h1>Pairing required</h1>
 <p>This device is not paired with Sensr yet. On the host PC, open the Sensr tray icon &rarr; <strong>Show LAN QR Code</strong> (or click the QR icon in the top pill) and scan it with this device.</p>
-<p>Scanning sets a local browser cookie automatically &mdash; no PIN needed.</p>
+<p>Scanning redeems a one-time 5-minute code and sets a local HttpOnly cookie automatically.</p>
 <details>
-<summary>Enter pairing token manually</summary>
-<form method="get" action="/">
-<input name="token" placeholder="32-char token from auth.token" autocomplete="off" spellcheck="false" required>
+<summary>Enter pairing code or token manually</summary>
+<form method="post" action="/api/pair">
+<input name="token" placeholder="32-char pair code or auth.token" autocomplete="off" spellcheck="false" required>
 <button type="submit">Pair</button>
 </form>
 </details>
@@ -1381,7 +1425,7 @@ button{background:#fafafa;color:#09090b;border:0;border-radius:8px;padding:8px 1
 </html>"#;
 
 #[cfg(target_os = "windows")]
-fn fill_random_bytes(buf: &mut [u8]) -> Result<(), String> {
+pub fn fill_random_bytes(buf: &mut [u8]) -> Result<(), String> {
     #[link(name = "bcrypt")]
     unsafe extern "system" {
         fn BCryptGenRandom(
@@ -1408,9 +1452,46 @@ fn fill_random_bytes(buf: &mut [u8]) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn fill_random_bytes(buf: &mut [u8]) -> Result<(), String> {
+pub fn fill_random_bytes(buf: &mut [u8]) -> Result<(), String> {
     let mut f = fs::File::open("/dev/urandom").map_err(|e| e.to_string())?;
     f.read_exact(buf).map_err(|e| e.to_string())
+}
+
+fn generate_hex_128() -> String {
+    let mut bytes = [0u8; 16];
+    fill_random_bytes(&mut bytes).expect("OS CSPRNG unavailable");
+    let mut token = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut token, "{b:02x}");
+    }
+    token
+}
+
+fn persist_auth_token(data_dir: &Path, token: &str) {
+    let _ = fs::create_dir_all(data_dir);
+    let path = data_dir.join("auth.token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let tmp = data_dir.join("auth.token.tmp");
+        if let Ok(mut f) = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            let _ = f.write_all(token.as_bytes());
+            let _ = f.write_all(b"\n");
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = write_file_atomic(&path, format!("{token}\n").as_bytes());
+    }
 }
 
 fn load_or_create_auth_token(data_dir: &Path) -> String {
@@ -1421,37 +1502,142 @@ fn load_or_create_auth_token(data_dir: &Path) -> String {
             return trimmed.to_ascii_lowercase();
         }
     }
+    let token = generate_hex_128();
+    persist_auth_token(data_dir, &token);
+    token
+}
 
-    let mut bytes = [0u8; 16];
-    fill_random_bytes(&mut bytes).expect("OS CSPRNG unavailable");
-    let mut token = String::with_capacity(32);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut token, "{b:02x}");
-    }
+struct AuthInner {
+    session_token: String,
+    pending_codes: Vec<(String, Instant)>,
+}
 
-    let _ = fs::create_dir_all(data_dir);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        if let Ok(mut f) = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            let _ = f.write_all(token.as_bytes());
-            let _ = f.write_all(b"\n");
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+pub struct AuthManager {
+    data_dir: PathBuf,
+    enabled: bool,
+    generation: AtomicU64,
+    on_rotate: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    inner: Mutex<AuthInner>,
+}
+
+impl AuthManager {
+    pub fn new(data_dir: PathBuf, enabled: bool) -> Self {
+        let session_token = if enabled {
+            load_or_create_auth_token(&data_dir)
+        } else {
+            String::new()
+        };
+        Self {
+            data_dir,
+            enabled,
+            generation: AtomicU64::new(1),
+            on_rotate: Mutex::new(None),
+            inner: Mutex::new(AuthInner {
+                session_token,
+                pending_codes: Vec::new(),
+            }),
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = fs::write(&path, format!("{token}\n"));
+
+    pub fn set_on_rotate<F: Fn() + Send + Sync + 'static>(&self, cb: F) {
+        *self.on_rotate.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(cb));
     }
 
-    token
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn verify_session_token(&self, candidate: &str) -> Option<u64> {
+        if !self.enabled {
+            return Some(self.generation.load(Ordering::Acquire));
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if ct_eq(candidate.as_bytes(), guard.session_token.as_bytes()) {
+            Some(self.generation.load(Ordering::Relaxed))
+        } else {
+            None
+        }
+    }
+
+    pub fn mint_pair_code(&self) -> Option<(String, u64)> {
+        if !self.enabled {
+            return None;
+        }
+        let code = generate_hex_128();
+        let expires = Instant::now() + Duration::from_secs(PAIR_CODE_TTL_SECS);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        guard.pending_codes.retain(|(_, exp)| *exp > now);
+        while guard.pending_codes.len() >= MAX_PENDING_PAIR_CODES {
+            guard.pending_codes.remove(0);
+        }
+        guard.pending_codes.push((code.clone(), expires));
+        Some((code, PAIR_CODE_TTL_SECS))
+    }
+
+    pub fn redeem_pair_code(&self, candidate: &str) -> Option<String> {
+        if !self.enabled || candidate.is_empty() {
+            return None;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        guard.pending_codes.retain(|(_, exp)| *exp > now);
+        // Constant-time scan over all active codes (no early exit leak)
+        let mut matched_idx: Option<usize> = None;
+        for (i, (code, _)) in guard.pending_codes.iter().enumerate() {
+            if ct_eq(candidate.as_bytes(), code.as_bytes()) {
+                matched_idx = Some(i);
+            }
+        }
+        if let Some(idx) = matched_idx {
+            guard.pending_codes.remove(idx);
+            Some(guard.session_token.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn redeem_pair_or_master(&self, candidate: &str) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(tok) = self.redeem_pair_code(trimmed) {
+            return Some(tok);
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if ct_eq(trimmed.as_bytes(), guard.session_token.as_bytes()) {
+            Some(guard.session_token.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn rotate_session_token(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let new_tok = generate_hex_128();
+        // Hold inner lock across disk persistence + memory update so concurrent rotations cannot desync disk vs memory
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            persist_auth_token(&self.data_dir, &new_tok);
+            guard.session_token = new_tok.clone();
+            guard.pending_codes.clear();
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Some(cb) = self.on_rotate.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            cb();
+        }
+        Some(new_tok)
+    }
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1502,7 +1688,6 @@ fn extract_bearer(headers: &HashMap<String, String>) -> Option<&str> {
         .get(..7)
         .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
     {
-        // First 7 bytes are ASCII ("bearer "), so byte index 7 is always a valid UTF-8 boundary.
         let tok = raw[7..].trim();
         if !tok.is_empty() {
             return Some(tok);
@@ -1511,19 +1696,18 @@ fn extract_bearer(headers: &HashMap<String, String>) -> Option<&str> {
     None
 }
 
-fn is_token_authorized(headers: &HashMap<String, String>, expected: &str) -> bool {
-    let exp = expected.as_bytes();
+fn is_token_authorized(headers: &HashMap<String, String>, auth: &AuthManager) -> Option<u64> {
     if let Some(cookie) = extract_cookie(headers, "sensr_auth") {
-        if ct_eq(cookie.as_bytes(), exp) {
-            return true;
+        if let Some(tok_gen) = auth.verify_session_token(cookie) {
+            return Some(tok_gen);
         }
     }
     if let Some(bearer) = extract_bearer(headers) {
-        if ct_eq(bearer.as_bytes(), exp) {
-            return true;
+        if let Some(tok_gen) = auth.verify_session_token(bearer) {
+            return Some(tok_gen);
         }
     }
-    false
+    None
 }
 
 fn url_authority(url: &str) -> Option<&str> {
@@ -1549,42 +1733,23 @@ fn url_authority(url: &str) -> Option<&str> {
     }
 }
 
-fn is_local_or_lan_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let oct = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || (oct[0] == 100 && (oct[1] & 0xC0) == 64) // CGNAT / Tailscale
-        }
-        IpAddr::V6(v6) => {
-            let seg = v6.segments();
-            v6.is_loopback()
-                || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
-                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link local
-        }
-    }
+fn is_local_or_lan_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || (oct[0] == 100 && (oct[1] & 0xC0) == 64) // CGNAT / Tailscale
 }
 
-fn is_allowed_host(host_header: &str, expected_port: u16) -> bool {
+/// Strict Host allowlist matching our IPv4 `0.0.0.0:<port>` listener:
+/// permits `localhost`, the PC's own OS hostname (`<host>` / `<host>.local`), and local/LAN IPv4 literals.
+fn is_allowed_host(host_header: &str, expected_port: u16, local_host: Option<&str>) -> bool {
     let raw = host_header.trim();
     if raw.is_empty() || !raw.is_ascii() {
         return false;
     }
 
-    let (host_part, port_part) = if let Some(rest) = raw.strip_prefix('[') {
-        let Some((ip6, tail)) = rest.split_once(']') else {
-            return false;
-        };
-        if tail.is_empty() {
-            (ip6, None)
-        } else if let Some(p) = tail.strip_prefix(':') {
-            (ip6, Some(p))
-        } else {
-            return false;
-        }
-    } else if let Some((h, p)) = raw.split_once(':') {
+    let (host_part, port_part) = if let Some((h, p)) = raw.split_once(':') {
         if p.contains(':') {
             return false;
         }
@@ -1595,6 +1760,9 @@ fn is_allowed_host(host_header: &str, expected_port: u16) -> bool {
 
     match port_part {
         Some(p) => {
+            if !p.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
             let Ok(parsed_port) = p.parse::<u16>() else {
                 return false;
             };
@@ -1612,9 +1780,25 @@ fn is_allowed_host(host_header: &str, expected_port: u16) -> bool {
     if host_part.eq_ignore_ascii_case("localhost") {
         return true;
     }
+    if let Some(own) = local_host {
+        if host_part.eq_ignore_ascii_case(own) {
+            return true;
+        }
+        if let Some(prefix) = host_part.strip_suffix(".local").or_else(|| {
+            if host_part.len() > 6 && host_part.as_bytes()[host_part.len() - 6..].eq_ignore_ascii_case(b".local") {
+                Some(&host_part[..host_part.len() - 6])
+            } else {
+                None
+            }
+        }) {
+            if prefix.eq_ignore_ascii_case(own) {
+                return true;
+            }
+        }
+    }
     host_part
-        .parse::<IpAddr>()
-        .map(is_local_or_lan_ip)
+        .parse::<std::net::Ipv4Addr>()
+        .map(is_local_or_lan_ipv4)
         .unwrap_or(false)
 }
 
@@ -1656,8 +1840,39 @@ fn is_same_origin_post(headers: &HashMap<String, String>) -> bool {
     true
 }
 
+fn is_json_content_type(headers: &HashMap<String, String>) -> bool {
+    let Some(ct) = headers.get("content-type") else {
+        return false;
+    };
+    let media_type = ct.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
+}
+
+fn has_sensr_csrf_header(headers: &HashMap<String, String>) -> bool {
+    headers
+        .get("x-sensr-requested")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false)
+}
+
+fn parse_form_token(body: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?;
+    for kv in text.split('&') {
+        if let Some((k, v)) = kv.split_once('=') {
+            if k == "token" {
+                let cleaned = v.trim();
+                if cleaned.is_ascii() && (32..=128).contains(&cleaned.len()) {
+                    return Some(cleaned.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 enum GateOutcome {
-    Allow,
+    Allow(u64),
+    AllowPublicPairPost,
     PairRedirect(String),
     Reject {
         status: &'static str,
@@ -1674,9 +1889,10 @@ fn evaluate_request_gate(
     headers: &HashMap<String, String>,
     is_loopback: bool,
     expected_port: u16,
-    auth_token: Option<&str>,
+    local_host: Option<&str>,
+    auth: &AuthManager,
 ) -> GateOutcome {
-    // 1. Strict Host allowlist blocks DNS rebinding (e.g. evil.com -> 127.0.0.1) before any trust decision
+    // 1. Strict Host allowlist blocks DNS rebinding before any trust decision
     match headers.get("host") {
         None => {
             return GateOutcome::Reject {
@@ -1686,7 +1902,7 @@ fn evaluate_request_gate(
                 body: br#"{"ok":false,"error":"missing host header"}"#,
             };
         }
-        Some(host) if !is_allowed_host(host, expected_port) => {
+        Some(host) if !is_allowed_host(host, expected_port, local_host) => {
             return GateOutcome::Reject {
                 status: "403 Forbidden",
                 content_type: "application/json; charset=utf-8",
@@ -1697,21 +1913,34 @@ fn evaluate_request_gate(
         Some(_) => {}
     }
 
-    // 2. Zero-friction QR pairing: GET /?token=<secret> sets HttpOnly SameSite=Lax cookie and redirects to /
-    if (method == "GET" || method == "HEAD") && path == "/" {
-        if let (Some(expected), Some(provided)) = (auth_token, query_param(query, "token")) {
-            if ct_eq(provided.as_bytes(), expected.as_bytes()) {
-                return GateOutcome::PairRedirect(expected.to_string());
+    // 2. One-time QR pairing link redemption: GET /?pair=<code>
+    if (method == "GET" || method == "HEAD") && path == "/" && auth.is_enabled() {
+        if let Some(provided) = query_param(query, "pair") {
+            if let Some(session_tok) = auth.redeem_pair_code(provided) {
+                return GateOutcome::PairRedirect(session_tok);
             }
         }
     }
 
-    // 3. Auth gate for non-loopback peers
-    let authorized = match auth_token {
-        None => true,
-        Some(tok) => is_loopback || is_token_authorized(headers, tok),
-    };
-    if !authorized {
+    // 3. Manual POST /api/pair form submission from PAIRING_REQUIRED_HTML (CSRF-protected)
+    if method == "POST" && path == "/api/pair" {
+        if !is_same_origin_post(headers) {
+            return GateOutcome::Reject {
+                status: "403 Forbidden",
+                content_type: "application/json; charset=utf-8",
+                extra_headers: "",
+                body: br#"{"ok":false,"error":"cross-origin request blocked"}"#,
+            };
+        }
+        return GateOutcome::AllowPublicPairPost;
+    }
+
+    // 4. Auth gate for non-loopback peers (captures exact token generation atomically under inner lock)
+    let auth_gen = if !auth.is_enabled() || is_loopback {
+        auth.generation()
+    } else if let Some(tok_gen) = is_token_authorized(headers, auth) {
+        tok_gen
+    } else {
         return if path.starts_with("/api/") {
             GateOutcome::Reject {
                 status: "401 Unauthorized",
@@ -1727,9 +1956,9 @@ fn evaluate_request_gate(
                 body: PAIRING_REQUIRED_HTML.as_bytes(),
             }
         };
-    }
+    };
 
-    // 4. Block cross-site browser requests to all /api/* routes (including GET /api/health & SSE)
+    // 5. Block cross-site browser requests to all /api/* routes (including GET /api/health & SSE)
     if path.starts_with("/api/") && is_cross_site_fetch(headers) {
         return GateOutcome::Reject {
             status: "403 Forbidden",
@@ -1739,17 +1968,32 @@ fn evaluate_request_gate(
         };
     }
 
-    // 5. POST CSRF origin/referer verification
-    if method == "POST" && !is_same_origin_post(headers) {
-        return GateOutcome::Reject {
-            status: "403 Forbidden",
-            content_type: "application/json; charset=utf-8",
-            extra_headers: "",
-            body: br#"{"ok":false,"error":"cross-origin request blocked"}"#,
+    // 6. POST CSRF checks: same-origin + strict JSON Content-Type (or custom header on /api/elevate)
+    if method == "POST" {
+        if !is_same_origin_post(headers) {
+            return GateOutcome::Reject {
+                status: "403 Forbidden",
+                content_type: "application/json; charset=utf-8",
+                extra_headers: "",
+                body: br#"{"ok":false,"error":"cross-origin request blocked"}"#,
+            };
+        }
+        let content_ok = if path == "/api/elevate" {
+            has_sensr_csrf_header(headers) || is_json_content_type(headers)
+        } else {
+            is_json_content_type(headers)
         };
+        if !content_ok {
+            return GateOutcome::Reject {
+                status: "415 Unsupported Media Type",
+                content_type: "application/json; charset=utf-8",
+                extra_headers: "",
+                body: br#"{"ok":false,"error":"application/json content-type required"}"#,
+            };
+        }
     }
 
-    GateOutcome::Allow
+    GateOutcome::Allow(auth_gen)
 }
 
 fn write_response_with_headers(
@@ -1768,7 +2012,7 @@ fn write_response_with_headers(
         "Connection: close"
     };
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\n{extra_headers}{conn}\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n{extra_headers}{conn}\r\n\r\n",
         body.len()
     );
     if stream.write_all(header.as_bytes()).is_err() {
@@ -1801,6 +2045,35 @@ fn write_response(
     )
 }
 
+fn is_windows_reserved_device(segment: &str) -> bool {
+    let base = segment.split('.').next().unwrap_or(segment).trim();
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn serve_static(
     req_path: &str,
     dist_override: Option<&Path>,
@@ -1816,7 +2089,21 @@ fn serve_static(
     let mut rel = PathBuf::new();
     for comp in Path::new(clean).components() {
         match comp {
-            Component::Normal(p) => rel.push(p),
+            Component::Normal(p) => {
+                let s = p.to_string_lossy();
+                if is_windows_reserved_device(&s) {
+                    return write_response(
+                        stream,
+                        "403 Forbidden",
+                        "text/plain",
+                        "no-store",
+                        b"Forbidden",
+                        false,
+                        head_only,
+                    );
+                }
+                rel.push(p);
+            }
             Component::CurDir => {}
             _ => {
                 return write_response(
@@ -1825,7 +2112,7 @@ fn serve_static(
                     "text/plain",
                     "no-store",
                     b"Forbidden",
-                    keep_alive,
+                    false,
                     head_only,
                 );
             }
@@ -1834,32 +2121,42 @@ fn serve_static(
 
     let rel_unix = rel.to_string_lossy().replace('\\', "/");
 
-    // 1. Explicit dev override via SENSR_DIST_DIR (or disk fallback if built without dist/)
+    // 1. Explicit dev override via SENSR_DIST_DIR (canonicalized to block symlink escapes)
     if let Some(dir) = dist_override {
-        let mut file_path = dir.join(&rel);
-        if !file_path.exists() || file_path.is_dir() {
-            file_path = dir.join("index.html");
-        }
-        if let Ok(bytes) = fs::read(&file_path) {
-            let ext = file_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let cache = if rel_unix.starts_with("assets/") {
-                "public, max-age=31536000, immutable"
-            } else {
-                "no-cache"
+        if let Ok(canon_dir) = fs::canonicalize(dir) {
+            let candidate = canon_dir.join(&rel);
+            let resolved = fs::canonicalize(&candidate)
+                .ok()
+                .filter(|p| p.starts_with(&canon_dir) && p.is_file());
+            let (file_path, is_asset) = match resolved {
+                Some(p) => (p, rel_unix.starts_with("assets/")),
+                None => (canon_dir.join("index.html"), false),
             };
-            return write_response(
-                stream,
-                "200 OK",
-                mime_for(&ext),
-                cache,
-                &bytes,
-                keep_alive,
-                head_only,
-            );
+            if let Ok(canon_final) = fs::canonicalize(&file_path) {
+                if canon_final.starts_with(&canon_dir) {
+                    if let Ok(bytes) = fs::read(&canon_final) {
+                        let ext = canon_final
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let cache = if is_asset {
+                            "public, max-age=31536000, immutable"
+                        } else {
+                            "no-cache"
+                        };
+                        return write_response(
+                            stream,
+                            "200 OK",
+                            mime_for(&ext),
+                            cache,
+                            &bytes,
+                            keep_alive,
+                            head_only,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1902,11 +2199,25 @@ fn serve_static(
     )
 }
 
-fn handle_sse(mut stream: TcpStream, state: Arc<AppState>) {
+fn build_sse_init_frames(guard: &LiveState, layout_json: &str) -> String {
+    let mut out = String::new();
+    if let Some(ref snap) = guard.last_snapshot {
+        let buf: Vec<&ChartPoint> = guard.buffer.iter().collect();
+        let payload = serde_json::json!({ "snapshot": snap, "buffer": buf });
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("event: init\ndata: {payload}\n\n"));
+    }
+    let _ = std::fmt::Write::write_fmt(&mut out, format_args!("event: layout\ndata: {layout_json}\n\n"));
+    out
+}
+
+fn handle_sse(mut stream: TcpStream, state: Arc<AppState>, is_loopback: bool, initial_gen: u64) {
+    if !is_loopback && state.auth.generation() != initial_gen {
+        return;
+    }
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(None);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n: connected\n\n";
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n: connected\n\n";
     if stream.write_all(hdr.as_bytes()).is_err() {
         return;
     }
@@ -1914,78 +2225,187 @@ fn handle_sse(mut stream: TcpStream, state: Arc<AppState>) {
     let init_layout = state
         .panel_layout
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .clone()
         .unwrap_or_else(|| "null".to_string());
     // Build initial SSE frames under lock, then drop lock BEFORE blocking network write
     let (mut seen_seq, init_bytes) = {
-        let mut guard = state.live.lock().unwrap();
+        let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
         guard.clients += 1;
         let seq = guard.seq;
-        let mut out = String::new();
-        if let Some(ref snap) = guard.last_snapshot {
-            let buf: Vec<&ChartPoint> = guard.buffer.iter().collect();
-            let payload = serde_json::json!({ "snapshot": snap, "buffer": buf });
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("event: init\ndata: {payload}\n\n"));
-        }
-        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("event: layout\ndata: {init_layout}\n\n"));
+        let out = build_sse_init_frames(&guard, &init_layout);
         state.cond.notify_all();
         (seq, out)
     };
-    if stream.write_all(init_bytes.as_bytes()).is_err() {
-        let mut guard = state.live.lock().unwrap();
+    if (!is_loopback && state.auth.generation() != initial_gen)
+        || stream.write_all(init_bytes.as_bytes()).is_err()
+    {
+        let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
         guard.clients = guard.clients.saturating_sub(1);
         return;
     }
 
     loop {
-        let frame = {
-            let mut guard = state.live.lock().unwrap();
-            while guard.seq == seen_seq {
+        if !is_loopback && state.auth.generation() != initial_gen {
+            break;
+        }
+        let pending_frames: Vec<Arc<String>> = {
+            let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.seq == seen_seq
+                && (is_loopback || state.auth.generation() == initial_gen)
+            {
                 let (g, timeout) = state
                     .cond
                     .wait_timeout(guard, Duration::from_secs(15))
-                    .unwrap();
+                    .unwrap_or_else(|e| e.into_inner());
                 guard = g;
                 if timeout.timed_out() {
                     break;
                 }
             }
+            if !is_loopback && state.auth.generation() != initial_gen {
+                break;
+            }
             if guard.seq != seen_seq {
-                seen_seq = guard.seq;
-                guard.last_event_frame.clone()
+                let oldest = guard.events.front().map(|(s, _)| *s).unwrap_or(guard.seq);
+                if seen_seq + 1 < oldest {
+                    // Client lagged past ring buffer capacity: rebuild full init + layout resync
+                    let cur_layout = state
+                        .panel_layout
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .unwrap_or_else(|| "null".to_string());
+                    seen_seq = guard.seq;
+                    vec![Arc::new(build_sse_init_frames(&guard, &cur_layout))]
+                } else {
+                    let mut batch = Vec::new();
+                    for (seq, frame) in &guard.events {
+                        if *seq > seen_seq {
+                            batch.push(Arc::clone(frame));
+                        }
+                    }
+                    seen_seq = guard.seq;
+                    batch
+                }
             } else {
-                Some(": keepalive\n\n".to_string())
+                vec![Arc::new(": keepalive\n\n".to_string())]
             }
         };
 
-        if let Some(data) = frame {
-            if stream.write_all(data.as_bytes()).is_err() {
+        if !is_loopback && state.auth.generation() != initial_gen {
+            break;
+        }
+        let mut failed = false;
+        for frame in pending_frames {
+            if stream.write_all(frame.as_bytes()).is_err() {
+                failed = true;
                 break;
             }
         }
+        if failed {
+            break;
+        }
     }
 
-    let mut guard = state.live.lock().unwrap();
+    let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
     guard.clients = guard.clients.saturating_sub(1);
 }
 
-struct ParsedHttpReq {
+struct ParsedHeaders {
     method: String,
     target: String,
+    http_10: bool,
     headers: HashMap<String, String>,
-    body: Vec<u8>,
+    content_len: usize,
+    request_deadline: Instant,
 }
 
-fn read_http_request(stream: &mut TcpStream, carry: &mut Vec<u8>) -> Option<ParsedHttpReq> {
+enum HeaderReadErr {
+    Closed,
+    BadRequest(&'static str),
+    PayloadTooLarge,
+    UnsupportedTransferEncoding,
+}
+
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn is_single_value_header(key: &str) -> bool {
+    matches!(
+        key,
+        "host"
+            | "content-length"
+            | "origin"
+            | "referer"
+            | "sec-fetch-site"
+            | "authorization"
+            | "content-type"
+            | "transfer-encoding"
+    )
+}
+
+fn read_http_headers(
+    stream: &mut TcpStream,
+    carry: &mut Vec<u8>,
+    idle_wait: Duration,
+    request_budget: Duration,
+) -> Result<ParsedHeaders, HeaderReadErr> {
     let mut raw = std::mem::take(carry);
     let mut tmp = [0u8; 1024];
     let mut header_end = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+    let mut req_deadline: Option<Instant> = if raw.is_empty() {
+        None
+    } else {
+        Some(Instant::now() + request_budget)
+    };
 
-    while header_end.is_none() && raw.len() < 16384 {
-        let n = stream.read(&mut tmp).ok()?;
-        if n == 0 {
-            return None;
+    while header_end.is_none() {
+        if raw.len() >= MAX_HEADER_BYTES {
+            return Err(HeaderReadErr::BadRequest("headers too large"));
+        }
+        let timeout = match req_deadline {
+            None => idle_wait,
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    return Err(HeaderReadErr::Closed);
+                }
+                dl - now
+            }
+        };
+        let _ = stream.set_read_timeout(Some(timeout));
+        let n = match stream.read(&mut tmp) {
+            Ok(0) => return Err(HeaderReadErr::Closed),
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                return Err(HeaderReadErr::Closed);
+            }
+            Err(_) => return Err(HeaderReadErr::Closed),
+        };
+        if req_deadline.is_none() {
+            req_deadline = Some(Instant::now() + request_budget);
         }
         raw.extend_from_slice(&tmp[..n]);
         if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -1994,109 +2414,273 @@ fn read_http_request(stream: &mut TcpStream, carry: &mut Vec<u8>) -> Option<Pars
         }
     }
 
-    let hend = header_end?;
-    let head_str = String::from_utf8_lossy(&raw[..hend]);
-    let mut lines = head_str.lines();
-    let first = lines.next()?;
-    let mut parts = first.split_whitespace();
-    let method = parts.next()?.to_string();
-    let target = parts.next()?.to_string();
+    let hend = header_end.ok_or(HeaderReadErr::Closed)?;
+    let request_deadline = req_deadline.unwrap_or_else(|| Instant::now() + request_budget);
+    if hend < raw.len() {
+        carry.extend_from_slice(&raw[hend..]);
+    }
+
+    let head_str = String::from_utf8_lossy(&raw[..hend - 4]);
+    let mut lines = head_str.split("\r\n");
+    let first = lines.next().ok_or(HeaderReadErr::BadRequest("empty request"))?;
+    let mut parts = first.split(' ');
+    let method = parts
+        .next()
+        .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_uppercase()))
+        .ok_or(HeaderReadErr::BadRequest("bad method"))?
+        .to_string();
+    let target = parts
+        .next()
+        .filter(|t| t.starts_with('/'))
+        .ok_or(HeaderReadErr::BadRequest("bad target"))?
+        .to_string();
+    let version = parts
+        .next()
+        .ok_or(HeaderReadErr::BadRequest("missing version"))?;
+    if parts.next().is_some() || (version != "HTTP/1.1" && version != "HTTP/1.0") {
+        return Err(HeaderReadErr::BadRequest("bad http version"));
+    }
+    let http_10 = version == "HTTP/1.0";
 
     let mut headers: HashMap<String, String> = HashMap::new();
     for ln in lines {
-        if let Some((k, v)) = ln.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if key == "cookie" {
-                headers
-                    .entry(key)
-                    .and_modify(|existing| {
-                        existing.push_str("; ");
-                        existing.push_str(val);
-                    })
-                    .or_insert_with(|| val.to_string());
-            } else {
-                headers.insert(key, val.to_string());
-            }
+        if ln.is_empty() {
+            continue;
+        }
+        let Some((k_raw, v_raw)) = ln.split_once(':') else {
+            return Err(HeaderReadErr::BadRequest("malformed header"));
+        };
+        // RFC 9112 §5.1: no whitespace allowed between field name and colon
+        if !is_valid_header_name(k_raw) {
+            return Err(HeaderReadErr::BadRequest("invalid header name"));
+        }
+        let key = k_raw.to_ascii_lowercase();
+        let val = v_raw.trim();
+        if key == "cookie" {
+            headers
+                .entry(key)
+                .and_modify(|existing| {
+                    existing.push_str("; ");
+                    existing.push_str(val);
+                })
+                .or_insert_with(|| val.to_string());
+        } else if is_single_value_header(&key) && headers.contains_key(&key) {
+            return Err(HeaderReadErr::BadRequest("duplicate header"));
+        } else {
+            headers.insert(key, val.to_string());
         }
     }
 
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
-        .min(65536);
+    if headers.contains_key("transfer-encoding") {
+        return Err(HeaderReadErr::UnsupportedTransferEncoding);
+    }
 
-    let mut body = raw[hend..].to_vec();
-    while body.len() < content_len {
-        let need = (content_len - body.len()).min(tmp.len());
-        let n = stream.read(&mut tmp[..need]).ok()?;
-        if n == 0 {
-            break;
+    let content_len = if let Some(cl_raw) = headers.get("content-length") {
+        if cl_raw.is_empty() || !cl_raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(HeaderReadErr::BadRequest("invalid content-length"));
         }
-        body.extend_from_slice(&tmp[..n]);
+        let parsed: usize = cl_raw
+            .parse()
+            .map_err(|_| HeaderReadErr::PayloadTooLarge)?;
+        if parsed > MAX_BODY_BYTES {
+            return Err(HeaderReadErr::PayloadTooLarge);
+        }
+        parsed
+    } else {
+        0
+    };
+
+    if (method == "GET" || method == "HEAD") && content_len > 0 {
+        return Err(HeaderReadErr::BadRequest("body not allowed on GET/HEAD"));
+    }
+
+    Ok(ParsedHeaders {
+        method,
+        target,
+        http_10,
+        headers,
+        content_len,
+        request_deadline,
+    })
+}
+
+fn read_http_body(
+    stream: &mut TcpStream,
+    carry: &mut Vec<u8>,
+    content_len: usize,
+    deadline: Instant,
+) -> Option<Vec<u8>> {
+    if content_len == 0 {
+        return Some(Vec::new());
+    }
+    let mut body = std::mem::take(carry);
+    let mut tmp = [0u8; 2048];
+    while body.len() < content_len {
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some(deadline - now));
+        let need = (content_len - body.len()).min(tmp.len());
+        match stream.read(&mut tmp[..need]) {
+            Ok(0) => return None, // Premature EOF: abort, never process truncated body
+            Ok(n) => body.extend_from_slice(&tmp[..n]),
+            Err(_) => return None,
+        }
     }
     if body.len() > content_len {
         carry.extend_from_slice(&body[content_len..]);
         body.truncate(content_len);
     }
-
-    Some(ParsedHttpReq {
-        method,
-        target,
-        headers,
-        body,
-    })
+    Some(body)
 }
 
 fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let is_loopback = is_loopback_peer(&stream);
-    let mut upgraded_timeout = false;
+    let mut verified_keepalive = is_loopback;
 
     let mut carry = Vec::new();
     for _ in 0..512 {
-        let Some(req) = read_http_request(&mut stream, &mut carry) else {
-            return;
+        let idle_wait = if verified_keepalive {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(2)
+        };
+        let req_budget = if verified_keepalive {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(2)
         };
 
-        let keep_alive = !req
+        let req = match read_http_headers(&mut stream, &mut carry, idle_wait, req_budget) {
+            Ok(r) => r,
+            Err(HeaderReadErr::Closed) => return,
+            Err(HeaderReadErr::BadRequest(msg)) => {
+                let body = format!(r#"{{"ok":false,"error":"{msg}"}}"#);
+                let _ = write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    "no-store",
+                    body.as_bytes(),
+                    false,
+                    false,
+                );
+                return;
+            }
+            Err(HeaderReadErr::PayloadTooLarge) => {
+                let _ = write_response(
+                    &mut stream,
+                    "413 Payload Too Large",
+                    "application/json; charset=utf-8",
+                    "no-store",
+                    br#"{"ok":false,"error":"payload too large"}"#,
+                    false,
+                    false,
+                );
+                return;
+            }
+            Err(HeaderReadErr::UnsupportedTransferEncoding) => {
+                let _ = write_response(
+                    &mut stream,
+                    "501 Not Implemented",
+                    "application/json; charset=utf-8",
+                    "no-store",
+                    br#"{"ok":false,"error":"transfer-encoding not supported"}"#,
+                    false,
+                    false,
+                );
+                return;
+            }
+        };
+
+        let conn_hdr = req
             .headers
             .get("connection")
-            .map(|v| v.to_ascii_lowercase().contains("close"))
-            .unwrap_or(false);
+            .map(|v| v.to_ascii_lowercase())
+            .unwrap_or_default();
+        let keep_alive = if req.http_10 {
+            conn_hdr.contains("keep-alive")
+        } else {
+            !conn_hdr.contains("close")
+        };
         let head_only = req.method == "HEAD";
         let (path, query) = req.target.split_once('?').unwrap_or((&req.target, ""));
 
-        match evaluate_request_gate(
+        let auth_gen = match evaluate_request_gate(
             &req.method,
             path,
             query,
             &req.headers,
             is_loopback,
             state.port,
-            state.auth_token.as_deref(),
+            state.local_host.as_deref(),
+            &state.auth,
         ) {
-            GateOutcome::PairRedirect(expected) => {
+            GateOutcome::PairRedirect(session_tok) => {
                 let extra = format!(
-                    "Location: /\r\nSet-Cookie: sensr_auth={expected}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000\r\n"
+                    "Location: /\r\nSet-Cookie: sensr_auth={session_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000\r\n"
                 );
-                let ok = write_response_with_headers(
+                let _ = write_response_with_headers(
                     &mut stream,
                     "302 Found",
                     "text/plain; charset=utf-8",
                     "no-store",
                     &extra,
                     b"",
-                    keep_alive,
+                    false,
                     head_only,
                 );
-                if !ok || !keep_alive {
+                return;
+            }
+            GateOutcome::AllowPublicPairPost => {
+                if req.content_len > 512 {
+                    let _ = write_response(
+                        &mut stream,
+                        "413 Payload Too Large",
+                        "application/json; charset=utf-8",
+                        "no-store",
+                        br#"{"ok":false,"error":"pairing body too large"}"#,
+                        false,
+                        false,
+                    );
                     return;
                 }
-                continue;
+                let Some(body) =
+                    read_http_body(&mut stream, &mut carry, req.content_len, req.request_deadline)
+                else {
+                    return;
+                };
+                if let Some(tok) = parse_form_token(&body) {
+                    if let Some(session_tok) = state.auth.redeem_pair_or_master(&tok) {
+                        let extra = format!(
+                            "Location: /\r\nSet-Cookie: sensr_auth={session_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000\r\n"
+                        );
+                        let _ = write_response_with_headers(
+                            &mut stream,
+                            "303 See Other",
+                            "text/plain; charset=utf-8",
+                            "no-store",
+                            &extra,
+                            b"",
+                            false,
+                            false,
+                        );
+                        return;
+                    }
+                }
+                let _ = write_response(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "text/html; charset=utf-8",
+                    "no-store",
+                    PAIRING_REQUIRED_HTML.as_bytes(),
+                    false,
+                    false,
+                );
+                return;
             }
             GateOutcome::Reject {
                 status,
@@ -2104,33 +2688,36 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 extra_headers,
                 body,
             } => {
-                let ok = write_response_with_headers(
+                // Always close immediately on reject: unauthenticated peers never keep slots pinned
+                let _ = write_response_with_headers(
                     &mut stream,
                     status,
                     content_type,
                     "no-store",
                     extra_headers,
                     body,
-                    keep_alive,
+                    false,
                     head_only,
                 );
-                if !ok || !keep_alive {
-                    return;
-                }
-                continue;
+                return;
             }
-            GateOutcome::Allow => {
-                if !upgraded_timeout {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-                    upgraded_timeout = true;
-                }
+            GateOutcome::Allow(tok_gen) => {
+                verified_keepalive = true;
+                tok_gen
             }
-        }
+        };
+
+        // Read body ONLY after headers + auth + CSRF passed
+        let Some(req_body) =
+            read_http_body(&mut stream, &mut carry, req.content_len, req.request_deadline)
+        else {
+            return;
+        };
 
         if req.method == "POST" {
             let ok = match path {
                 "/api/control/media" => {
-                    let Ok(cmd) = serde_json::from_slice::<MediaCmdBody>(&req.body) else {
+                    let Ok(cmd) = serde_json::from_slice::<MediaCmdBody>(&req_body) else {
                         let _ = write_response(
                             &mut stream,
                             "400 Bad Request",
@@ -2180,7 +2767,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     }
                 }
                 "/api/control/audio" => {
-                    let Ok(cmd) = serde_json::from_slice::<AudioCmdBody>(&req.body) else {
+                    let Ok(cmd) = serde_json::from_slice::<AudioCmdBody>(&req_body) else {
                         let _ = write_response(
                             &mut stream,
                             "400 Bad Request",
@@ -2236,7 +2823,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     }
                 }
                 "/api/layout" => {
-                    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&req_body) else {
                         let _ = write_response(
                             &mut stream,
                             "400 Bad Request",
@@ -2266,15 +2853,21 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         }
                         continue;
                     }
-                    let serialized = if val.is_null() {
-                        *state.panel_layout.lock().unwrap() = None;
-                        let _ = fs::remove_file(&state.layout_path);
-                        "null".to_string()
-                    } else {
-                        let s = serde_json::to_string(&val).unwrap_or_else(|_| "[]".to_string());
-                        let _ = fs::write(&state.layout_path, &s);
-                        *state.panel_layout.lock().unwrap() = Some(s.clone());
-                        s
+                    let serialized = {
+                        let mut guard = state
+                            .panel_layout
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if val.is_null() {
+                            *guard = None;
+                            let _ = fs::remove_file(&state.layout_path);
+                            "null".to_string()
+                        } else {
+                            let s = serde_json::to_string(&val).unwrap_or_else(|_| "[]".to_string());
+                            let _ = write_file_atomic(&state.layout_path, s.as_bytes());
+                            *guard = Some(s.clone());
+                            s
+                        }
                     };
                     broadcast_layout(&state, &serialized);
                     write_response(
@@ -2288,7 +2881,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     )
                 }
                 "/api/action" => {
-                    let Ok(cmd) = serde_json::from_slice::<ActionCmdBody>(&req.body) else {
+                    let Ok(cmd) = serde_json::from_slice::<ActionCmdBody>(&req_body) else {
                         let _ = write_response(
                             &mut stream,
                             "400 Bad Request",
@@ -2346,6 +2939,69 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         }
                     }
                 }
+                "/api/pair-code" => {
+                    if !is_loopback {
+                        write_response(
+                            &mut stream,
+                            "403 Forbidden",
+                            "application/json; charset=utf-8",
+                            "no-store",
+                            br#"{"ok":false,"error":"pairing codes can only be minted from localhost"}"#,
+                            false,
+                            false,
+                        )
+                    } else {
+                        let lan_url = current_lan_url(state.port);
+                        let payload = match state.auth.mint_pair_code() {
+                            Some((code, ttl)) => serde_json::json!({
+                                "ok": true,
+                                "authEnabled": true,
+                                "lanUrl": lan_url,
+                                "pairUrl": format!("{lan_url}/?pair={code}"),
+                                "expiresInSec": ttl,
+                            }),
+                            None => serde_json::json!({
+                                "ok": true,
+                                "authEnabled": false,
+                                "lanUrl": lan_url,
+                            }),
+                        };
+                        let body = serde_json::to_vec(&payload).unwrap_or_default();
+                        write_response(
+                            &mut stream,
+                            "200 OK",
+                            "application/json; charset=utf-8",
+                            "no-store",
+                            &body,
+                            keep_alive,
+                            false,
+                        )
+                    }
+                }
+                "/api/auth/rotate" => {
+                    if !is_loopback {
+                        write_response(
+                            &mut stream,
+                            "403 Forbidden",
+                            "application/json; charset=utf-8",
+                            "no-store",
+                            br#"{"ok":false,"error":"token rotation allowed from localhost only"}"#,
+                            false,
+                            false,
+                        )
+                    } else {
+                        let _ = state.auth.rotate_session_token();
+                        write_response(
+                            &mut stream,
+                            "200 OK",
+                            "application/json; charset=utf-8",
+                            "no-store",
+                            br#"{"ok":true}"#,
+                            keep_alive,
+                            false,
+                        )
+                    }
+                }
                 "/api/elevate" => {
                     if !is_loopback {
                         write_response(
@@ -2354,16 +3010,41 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                             "application/json; charset=utf-8",
                             "no-store",
                             br#"{"ok":false,"error":"elevation allowed from localhost only"}"#,
+                            false,
+                            false,
+                        )
+                    } else if state.elevated {
+                        write_response(
+                            &mut stream,
+                            "200 OK",
+                            "application/json; charset=utf-8",
+                            "no-store",
+                            br#"{"ok":true}"#,
+                            keep_alive,
+                            false,
+                        )
+                    } else if state
+                        .elevating_in_flight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        write_response(
+                            &mut stream,
+                            "409 Conflict",
+                            "application/json; charset=utf-8",
+                            "no-store",
+                            br#"{"ok":false,"error":"elevation already in progress"}"#,
                             keep_alive,
                             false,
                         )
                     } else {
-                        if !state.elevated {
-                            let _ = thread::Builder::new().name("elevate".into()).spawn(|| {
-                                thread::sleep(Duration::from_millis(120));
-                                platform::trigger_elevated_relaunch(false);
-                            });
-                        }
+                        let st = Arc::clone(&state);
+                        let _ = thread::Builder::new().name("elevate".into()).spawn(move || {
+                            thread::sleep(Duration::from_millis(120));
+                            platform::trigger_elevated_relaunch(false);
+                            // If user cancelled UAC prompt, clear single-flight guard
+                            st.elevating_in_flight.store(false, Ordering::Release);
+                        });
                         write_response(
                             &mut stream,
                             "200 OK",
@@ -2405,33 +3086,47 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         }
 
         if path == "/api/stream" {
-            handle_sse(stream, state);
+            if head_only {
+                let _ = write_response(
+                    &mut stream,
+                    "405 Method Not Allowed",
+                    "text/plain",
+                    "no-store",
+                    b"Method Not Allowed",
+                    false,
+                    true,
+                );
+                return;
+            }
+            handle_sse(stream, state, is_loopback, auth_gen);
             return;
         }
 
         let ok = match path {
             "/api/health" => {
+                // Copy state under short lock and drop BEFORE network/registry/socket I/O
+                let (sse_clients, probe_ok, last_error) = {
+                    let guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        guard.clients,
+                        guard.last_error.is_none() && guard.last_snapshot.is_some(),
+                        guard.last_error.clone(),
+                    )
+                };
                 let (ws_mb, priv_mb) = process_memory_mb();
-                let guard = state.live.lock().unwrap();
-                let lan_url = current_lan_url(state.port);
-                let pair_url = state
-                    .auth_token
-                    .as_deref()
-                    .map(|tok| format!("{lan_url}/?token={tok}"));
                 let resp = HealthResponse {
                     ok: true,
                     uptime_sec: state.started_at.elapsed().as_secs(),
                     rss_mb: ws_mb,
                     heap_mb: priv_mb,
-                    sse_clients: guard.clients,
-                    probe_ok: guard.last_error.is_none() && guard.last_snapshot.is_some(),
+                    sse_clients,
+                    probe_ok,
                     elevated: state.elevated,
                     pawnio_installed: platform::is_pawnio_installed(),
-                    last_error: guard.last_error.clone(),
-                    lan_url,
+                    last_error,
+                    lan_url: current_lan_url(state.port),
                     port: state.port,
-                    auth_enabled: state.auth_token.is_some(),
-                    pair_url,
+                    auth_enabled: state.auth.is_enabled(),
                 };
                 let body = serde_json::to_vec(&resp).unwrap_or_default();
                 write_response(
@@ -2447,7 +3142,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             "/api/current" => match collect_full_snapshot(&state) {
                 Ok(snap) => {
                     {
-                        let mut guard = state.live.lock().unwrap();
+                        let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
                         guard.last_snapshot = Some(snap.clone());
                         guard.last_error = None;
                     }
@@ -2464,7 +3159,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 }
                 Err(e) => {
                     {
-                        let mut guard = state.live.lock().unwrap();
+                        let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
                         guard.last_error = Some(e.clone());
                     }
                     let body =
@@ -2481,15 +3176,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 }
             },
             "/api/history" => {
-                let range = query
-                    .split('&')
-                    .filter_map(|kv| kv.split_once('='))
-                    .find(|(k, _)| *k == "range")
-                    .map(|(_, v)| v)
-                    .unwrap_or("24h");
-                let mut cache = state.csv_cache.lock().unwrap();
-                let hist = get_history(range, &state.history_dir, &mut cache);
-                drop(cache);
+                let range = query_param(query, "range").unwrap_or("24h");
+                let hist = get_history(range, &state.history_dir, &state.csv_cache);
                 let body = serde_json::to_vec(&hist).unwrap_or_default();
                 write_response(
                     &mut stream,
@@ -2505,7 +3193,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 let json = state
                     .panel_layout
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .clone()
                     .unwrap_or_else(|| "null".to_string());
                 write_response(
@@ -2635,11 +3323,8 @@ fn main() {
     let spikes_path = data_dir.join("spikes.json");
     let layout_path = data_dir.join("panel-layout.json");
     let initial_layout = load_saved_layout(&layout_path);
-    let auth_token = if no_auth {
-        None
-    } else {
-        Some(load_or_create_auth_token(&data_dir))
-    };
+    let auth = Arc::new(AuthManager::new(data_dir.clone(), !no_auth));
+    let local_host = local_hostname();
 
     let bind_attempts = if elevating { 30 } else { 1 };
     let mut listener = None;
@@ -2665,7 +3350,9 @@ fn main() {
             started_at: Instant::now(),
             port,
             elevated,
-            auth_token: auth_token.clone(),
+            elevating_in_flight: AtomicBool::new(false),
+            local_host,
+            auth: Arc::clone(&auth),
             dist_override,
             history_dir,
             layout_path,
@@ -2677,7 +3364,7 @@ fn main() {
                 last_snapshot: None,
                 last_error: None,
                 buffer: VecDeque::with_capacity(MAX_LIVE_POINTS),
-                last_event_frame: None,
+                events: VecDeque::with_capacity(MAX_SSE_RING_EVENTS),
             }),
             cond: Condvar::new(),
             csv_cache: Mutex::new(CsvCache::new()),
@@ -2702,68 +3389,148 @@ fn main() {
         }
     });
 
+    // Wake all waiting SSE streams immediately whenever auth token rotates (via HTTP API or tray)
+    {
+        let st_weak = Arc::downgrade(&state);
+        auth.set_on_rotate(move || {
+            if let Some(st) = st_weak.upgrade() {
+                // Acquire & release live lock before notify_all to avoid missed wakeups
+                let _g = st.live.lock().unwrap_or_else(|e| e.into_inner());
+                st.cond.notify_all();
+            }
+        });
+    }
+
     spawn_poller(Arc::clone(&state));
 
-    // Trim cold WinRT/COM startup pages once after boot
-    let _ = thread::Builder::new()
-        .name("trimmer".into())
-        .stack_size(64 * 1024)
-        .spawn(|| {
-            thread::sleep(Duration::from_secs(4));
-            trim_working_set();
-        });
-
-    // HTTP accept loop in background thread with bounded concurrent client threads
-    struct ConnGuard(Arc<AtomicUsize>);
+    // Partitioned connection pools: loopback is isolated from LAN so LAN peers can never lock out the host PC
+    struct ConnPools {
+        loopback: AtomicUsize,
+        lan: Mutex<(usize, HashMap<IpAddr, usize>)>,
+    }
+    enum SlotKind {
+        Loopback,
+        Lan(IpAddr),
+    }
+    struct ConnGuard {
+        pools: Arc<ConnPools>,
+        kind: SlotKind,
+    }
     impl Drop for ConnGuard {
         fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::AcqRel);
+            match self.kind {
+                SlotKind::Loopback => {
+                    self.pools.loopback.fetch_sub(1, Ordering::AcqRel);
+                }
+                SlotKind::Lan(ip) => {
+                    let mut g = self.pools.lan.lock().unwrap_or_else(|e| e.into_inner());
+                    g.0 = g.0.saturating_sub(1);
+                    if let Some(cnt) = g.1.get_mut(&ip) {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            g.1.remove(&ip);
+                        }
+                    }
+                }
+            }
         }
     }
-    let active_conns = Arc::new(AtomicUsize::new(0));
+
+    let pools = Arc::new(ConnPools {
+        loopback: AtomicUsize::new(0),
+        lan: Mutex::new((0, HashMap::new())),
+    });
     let http_state = Arc::clone(&state);
     let _ = thread::Builder::new()
         .name("http-server".into())
-        .stack_size(128 * 1024)
         .spawn(move || {
             for incoming in listener.incoming().flatten() {
-                let mut acquired = false;
-                let mut cur = active_conns.load(Ordering::Acquire);
-                while cur < MAX_CONCURRENT_CONNS {
-                    match active_conns.compare_exchange_weak(
-                        cur,
-                        cur + 1,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => {
-                            acquired = true;
-                            break;
-                        }
-                        Err(actual) => cur = actual,
+                let peer_ip = match incoming.peer_addr() {
+                    Ok(addr) => addr.ip(),
+                    Err(_) => {
+                        drop(incoming);
+                        continue;
                     }
-                }
-                if !acquired {
-                    drop(incoming);
-                    continue;
-                }
-                let guard = ConnGuard(Arc::clone(&active_conns));
+                };
+                let is_lb = match peer_ip {
+                    IpAddr::V4(v4) => v4.is_loopback(),
+                    IpAddr::V6(v6) => {
+                        v6.is_loopback()
+                            || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                    }
+                };
+
+                let guard = if is_lb {
+                    let mut acquired = false;
+                    let mut cur = pools.loopback.load(Ordering::Acquire);
+                    while cur < MAX_LOOPBACK_CONNS {
+                        match pools.loopback.compare_exchange_weak(
+                            cur,
+                            cur + 1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => {
+                                acquired = true;
+                                break;
+                            }
+                            Err(actual) => cur = actual,
+                        }
+                    }
+                    if !acquired {
+                        drop(incoming);
+                        continue;
+                    }
+                    ConnGuard {
+                        pools: Arc::clone(&pools),
+                        kind: SlotKind::Loopback,
+                    }
+                } else {
+                    let acquired = {
+                        let mut g = pools.lan.lock().unwrap_or_else(|e| e.into_inner());
+                        let per_ip = g.1.get(&peer_ip).copied().unwrap_or(0);
+                        if g.0 < MAX_LAN_CONNS && per_ip < MAX_LAN_CONNS_PER_IP {
+                            g.0 += 1;
+                            *g.1.entry(peer_ip).or_insert(0) += 1;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if !acquired {
+                        drop(incoming);
+                        continue;
+                    }
+                    ConnGuard {
+                        pools: Arc::clone(&pools),
+                        kind: SlotKind::Lan(peer_ip),
+                    }
+                };
+
                 let st = Arc::clone(&http_state);
-                let _ = thread::Builder::new()
-                    .stack_size(128 * 1024)
-                    .spawn(move || {
-                        let _guard = guard;
-                        handle_client(incoming, st);
-                    });
+                let _ = thread::Builder::new().spawn(move || {
+                    let _guard = guard;
+                    handle_client(incoming, st);
+                });
             }
         });
 
-    platform::run_main_loop(port, current_lan_url, auth_token, open_on_start);
+    platform::run_main_loop(port, current_lan_url, auth, open_on_start);
 }
 
 #[cfg(test)]
 mod auth_tests {
     use super::*;
+
+    fn temp_auth_dir(tag: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "sensr_auth_{tag}_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
 
     #[test]
     fn constant_time_eq_works() {
@@ -2774,195 +3541,132 @@ mod auth_tests {
 
     #[test]
     fn extracts_cookie_and_bearer_without_utf8_panic() {
+        let dir = temp_auth_dir("bearer");
+        let auth = AuthManager::new(dir.clone(), true);
+        let tok = fs::read_to_string(dir.join("auth.token")).unwrap().trim().to_string();
+
         let mut h = HashMap::new();
-        h.insert("cookie".into(), "foo=bar; sensr_auth=deadbeef1234; baz=1".into());
-        assert_eq!(extract_cookie(&h, "sensr_auth"), Some("deadbeef1234"));
-        assert!(is_token_authorized(&h, "deadbeef1234"));
-        assert!(!is_token_authorized(&h, "wrongtoken00"));
+        h.insert("cookie".into(), format!("foo=bar; sensr_auth={tok}; baz=1"));
+        assert_eq!(extract_cookie(&h, "sensr_auth"), Some(tok.as_str()));
+        assert!(is_token_authorized(&h, &auth).is_some());
 
         let mut hb = HashMap::new();
-        hb.insert("authorization".into(), "Bearer cafebabe99".into());
-        assert_eq!(extract_bearer(&hb), Some("cafebabe99"));
-        assert!(is_token_authorized(&hb, "cafebabe99"));
-        assert!(!is_token_authorized(&hb, "other"));
+        hb.insert("authorization".into(), format!("Bearer {tok}"));
+        assert_eq!(extract_bearer(&hb), Some(tok.as_str()));
+        assert!(is_token_authorized(&hb, &auth).is_some());
 
         // Non-ASCII UTF-8 boundary regression: byte 7 lands mid-codepoint in "aaaaaaé"
         for hostile in ["aaaaaaé", "éééééééé", "Bearer\u{00e9}tok", "🔒🔒🔒🔒"] {
             let mut bad = HashMap::new();
             bad.insert("authorization".into(), hostile.into());
             assert_eq!(extract_bearer(&bad), None);
-            assert!(!is_token_authorized(&bad, "deadbeef1234"));
+            assert!(is_token_authorized(&bad, &auth).is_none());
             assert_eq!(url_authority(hostile), None);
         }
         assert_eq!(url_authority("http://127.0.0.1:3845/path"), Some("127.0.0.1:3845"));
         assert_eq!(url_authority("HTTPS://localhost:3845"), Some("localhost:3845"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn host_allowlist_blocks_dns_rebinding() {
-        // Allowed local & LAN hosts
-        assert!(is_allowed_host("127.0.0.1:3845", 3845));
-        assert!(is_allowed_host("localhost:3845", 3845));
-        assert!(is_allowed_host("LOCALHOST:3845", 3845));
-        assert!(is_allowed_host("[::1]:3845", 3845));
-        assert!(is_allowed_host("192.168.1.71:3845", 3845));
-        assert!(is_allowed_host("10.0.0.5:3845", 3845));
-        assert!(is_allowed_host("100.64.1.2:3845", 3845));
-        assert!(is_allowed_host("localhost", 80));
+    fn host_allowlist_blocks_dns_rebinding_and_allows_own_hostname() {
+        let own = Some("DESKTOP-PC");
+        assert!(is_allowed_host("127.0.0.1:3845", 3845, own));
+        assert!(is_allowed_host("localhost:3845", 3845, own));
+        assert!(is_allowed_host("LOCALHOST:3845", 3845, own));
+        assert!(is_allowed_host("desktop-pc:3845", 3845, own));
+        assert!(is_allowed_host("desktop-pc.local:3845", 3845, own));
+        assert!(is_allowed_host("192.168.1.71:3845", 3845, own));
+        assert!(is_allowed_host("10.0.0.5:3845", 3845, own));
+        assert!(is_allowed_host("100.64.1.2:3845", 3845, own));
+        assert!(is_allowed_host("localhost", 80, own));
 
-        // Blocked DNS rebinding domains, public IPs, wrong ports, malformed
-        assert!(!is_allowed_host("evil.com:3845", 3845));
-        assert!(!is_allowed_host("127.0.0.1.evil.com:3845", 3845));
-        assert!(!is_allowed_host("1.2.3.4:3845", 3845));
-        assert!(!is_allowed_host("127.0.0.1:9999", 3845));
-        assert!(!is_allowed_host("127.0.0.1", 3845));
-        assert!(!is_allowed_host("", 3845));
-        assert!(!is_allowed_host("evilé.com:3845", 3845));
+        assert!(!is_allowed_host("evil.com:3845", 3845, own));
+        assert!(!is_allowed_host("evil.local:3845", 3845, own));
+        assert!(!is_allowed_host("127.0.0.1.evil.com:3845", 3845, own));
+        assert!(!is_allowed_host("1.2.3.4:3845", 3845, own));
+        assert!(!is_allowed_host("127.0.0.1:9999", 3845, own));
+        assert!(!is_allowed_host("127.0.0.1", 3845, own));
+        assert!(!is_allowed_host("", 3845, own));
+        assert!(!is_allowed_host("evilé.com:3845", 3845, own));
     }
 
     #[test]
-    fn csrf_guard_blocks_cross_origin_and_allows_same_origin() {
-        let mut same = HashMap::new();
-        same.insert("host".into(), "192.168.1.42:3845".into());
-        same.insert("origin".into(), "http://192.168.1.42:3845".into());
-        same.insert("sec-fetch-site".into(), "same-origin".into());
-        assert!(is_same_origin_post(&same));
+    fn ephemeral_pair_code_is_single_use_and_rotation_revokes_old_token() {
+        let dir = temp_auth_dir("pair");
+        let auth = AuthManager::new(dir.clone(), true);
+        let tok1 = fs::read_to_string(dir.join("auth.token")).unwrap().trim().to_string();
 
-        let mut evil = HashMap::new();
-        evil.insert("host".into(), "127.0.0.1:3845".into());
-        evil.insert("origin".into(), "https://evil.example".into());
-        evil.insert("sec-fetch-site".into(), "cross-site".into());
-        assert!(!is_same_origin_post(&evil));
+        let (code, ttl) = auth.mint_pair_code().expect("mint pair code");
+        assert_eq!(code.len(), 32);
+        assert_eq!(ttl, PAIR_CODE_TTL_SECS);
+        assert_ne!(code, tok1);
 
-        let mut null_orig = HashMap::new();
-        null_orig.insert("host".into(), "127.0.0.1:3845".into());
-        null_orig.insert("origin".into(), "null".into());
-        assert!(!is_same_origin_post(&null_orig));
+        // First redemption succeeds; second redemption of same code MUST fail (single-use)
+        assert_eq!(auth.redeem_pair_code(&code).as_deref(), Some(tok1.as_str()));
+        assert_eq!(auth.redeem_pair_code(&code), None);
 
-        let mut sfs_cross = HashMap::new();
-        sfs_cross.insert("host".into(), "127.0.0.1:3845".into());
-        sfs_cross.insert("sec-fetch-site".into(), "cross-site".into());
-        assert!(!is_same_origin_post(&sfs_cross));
-
-        let mut cli = HashMap::new();
-        cli.insert("host".into(), "127.0.0.1:3845".into());
-        assert!(is_same_origin_post(&cli));
+        // Mint another code, then rotate session token -> old token & pending codes revoked
+        let (code2, _) = auth.mint_pair_code().expect("mint code2");
+        let tok2 = auth.rotate_session_token().expect("rotate");
+        assert_ne!(tok1, tok2);
+        assert!(auth.verify_session_token(&tok1).is_none());
+        assert!(auth.verify_session_token(&tok2).is_some());
+        assert_eq!(auth.redeem_pair_code(&code2), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn tcp_integration_hostile_requests_do_not_panic_or_bypass() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-        let port = listener.local_addr().unwrap().port();
-        let token = "0123456789abcdef0123456789abcdef";
-
-        let server = thread::spawn(move || {
-            for _ in 0..4 {
-                let (mut stream, _) = listener.accept().expect("accept");
-                let mut carry = Vec::new();
-                let req = read_http_request(&mut stream, &mut carry).expect("parse req");
-                let (path, query) = req.target.split_once('?').unwrap_or((&req.target, ""));
-                // Simulate non-loopback on test 1 (hostile UTF-8 bearer), loopback on tests 2-4
-                let is_loopback = !req.headers.contains_key("x-sim-lan");
-                match evaluate_request_gate(
-                    &req.method,
-                    path,
-                    query,
-                    &req.headers,
-                    is_loopback,
-                    port,
-                    Some(token),
-                ) {
-                    GateOutcome::Reject {
-                        status,
-                        content_type,
-                        extra_headers,
-                        body,
-                    } => {
-                        let _ = write_response_with_headers(
-                            &mut stream,
-                            status,
-                            content_type,
-                            "no-store",
-                            extra_headers,
-                            body,
-                            false,
-                            false,
-                        );
-                    }
-                    GateOutcome::Allow => {
-                        let _ = write_response(
-                            &mut stream,
-                            "200 OK",
-                            "application/json; charset=utf-8",
-                            "no-store",
-                            br#"{"ok":true}"#,
-                            false,
-                            false,
-                        );
-                    }
-                    GateOutcome::PairRedirect(_) => {
-                        let _ = write_response(
-                            &mut stream,
-                            "302 Found",
-                            "text/plain",
-                            "no-store",
-                            b"",
-                            false,
-                            false,
-                        );
-                    }
-                }
-            }
-        });
-
-        let send_raw = |raw: &str| -> String {
-            let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-            s.write_all(raw.as_bytes()).expect("write");
-            let mut resp = String::new();
-            s.read_to_string(&mut resp).expect("read");
-            resp
+    fn strict_http_parser_rejects_smuggling_and_oversized_content_length() {
+        let send_parse = |raw: &str| -> Result<ParsedHeaders, HeaderReadErr> {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let payload = raw.as_bytes().to_vec();
+            let client = thread::spawn(move || {
+                let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                let _ = s.write_all(&payload);
+            });
+            let (mut srv, _) = listener.accept().unwrap();
+            let mut carry = Vec::new();
+            let res = read_http_headers(
+                &mut srv,
+                &mut carry,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            );
+            let _ = client.join();
+            res
         };
 
-        // 1. Unauthenticated LAN UTF-8 mid-char Authorization header -> must NOT panic, returns 401
-        let r1 = send_raw(&format!(
-            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Sim-Lan: 1\r\nAuthorization: aaaaaaé\r\nConnection: close\r\n\r\n"
+        // Oversized Content-Length -> 413 (NOT silently truncated!)
+        assert!(matches!(
+            send_parse("POST /api/layout HTTP/1.1\r\nHost: 127.0.0.1:3845\r\nContent-Length: 70000\r\n\r\n"),
+            Err(HeaderReadErr::PayloadTooLarge)
         ));
-        assert!(r1.starts_with("HTTP/1.1 401 Unauthorized"), "r1={r1}");
-
-        // 2. DNS rebinding attack from loopback with evil.com Host & matching Origin -> 403
-        let r2 = send_raw(&format!(
-            "POST /api/action HTTP/1.1\r\nHost: evil.com:{port}\r\nOrigin: http://evil.com:{port}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        // Transfer-Encoding: chunked -> 501
+        assert!(matches!(
+            send_parse("POST /api/layout HTTP/1.1\r\nHost: 127.0.0.1:3845\r\nTransfer-Encoding: chunked\r\n\r\n"),
+            Err(HeaderReadErr::UnsupportedTransferEncoding)
         ));
-        assert!(r2.starts_with("HTTP/1.1 403 Forbidden"), "r2={r2}");
-
-        // 3. Hostile non-ASCII UTF-8 Origin on loopback POST -> must NOT panic, returns 403
-        let r3 = send_raw(&format!(
-            "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: éééééééé\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        // Duplicate Content-Length -> 400
+        assert!(matches!(
+            send_parse("POST /api/layout HTTP/1.1\r\nHost: 127.0.0.1:3845\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\n"),
+            Err(HeaderReadErr::BadRequest(_))
         ));
-        assert!(r3.starts_with("HTTP/1.1 403 Forbidden"), "r3={r3}");
-
-        // 4. Cross-site GET /api/health from loopback browser -> 403
-        let r4 = send_raw(&format!(
-            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n"
+        // Whitespace before colon (RFC 9112 §5.1) -> 400
+        assert!(matches!(
+            send_parse("GET /api/health HTTP/1.1\r\nHost : 127.0.0.1:3845\r\n\r\n"),
+            Err(HeaderReadErr::BadRequest(_))
         ));
-        assert!(r4.starts_with("HTTP/1.1 403 Forbidden"), "r4={r4}");
-
-        server.join().expect("server thread finished cleanly without panic");
-    }
-
-    #[test]
-    fn auth_token_generates_and_persists() {
-        let dir = env::temp_dir().join(format!(
-            "sensr_auth_test_{}_{}",
-            std::process::id(),
-            now_unix_ms()
+        // Non-digit Content-Length ("+10") -> 400
+        assert!(matches!(
+            send_parse("POST /api/layout HTTP/1.1\r\nHost: 127.0.0.1:3845\r\nContent-Length: +10\r\n\r\n"),
+            Err(HeaderReadErr::BadRequest(_))
         ));
-        let _ = fs::remove_dir_all(&dir);
-        let t1 = load_or_create_auth_token(&dir);
-        assert_eq!(t1.len(), 32);
-        assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()));
-        let t2 = load_or_create_auth_token(&dir);
-        assert_eq!(t1, t2);
-        let _ = fs::remove_dir_all(&dir);
+        // Body on GET -> 400
+        assert!(matches!(
+            send_parse("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:3845\r\nContent-Length: 4\r\n\r\n"),
+            Err(HeaderReadErr::BadRequest(_))
+        ));
     }
 }

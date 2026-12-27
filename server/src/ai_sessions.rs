@@ -188,10 +188,20 @@ fn extract_json_str_field(text: &str, key: &str) -> Option<String> {
     None
 }
 
+fn is_safe_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id != "."
+        && id != ".."
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 /// Parse an ISO-8601 / RFC 3339 UTC timestamp like `"2026-12-26 23:17:33.9701389+00:00"` into unix seconds.
 fn parse_utc_timestamp_secs(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    if s.len() < 19 {
+    if s.len() < 19 || !s.is_ascii() {
         return None;
     }
     let b = s.as_bytes();
@@ -311,12 +321,18 @@ fn parse_pbtxt_annotation(text: &str) -> AgAnnotation {
 }
 
 fn read_antigravity_annotation(ag_dir: &Path, conv_id: &str) -> Option<AgAnnotation> {
+    if !is_safe_session_id(conv_id) {
+        return None;
+    }
     let path = ag_dir.join("annotations").join(format!("{conv_id}.pbtxt"));
     let raw = read_prefix(&path, 1024)?;
     Some(parse_pbtxt_annotation(&raw))
 }
 
 fn read_antigravity_subagent_role(ag_dir: &Path, parent_id: &str, child_id: &str) -> Option<String> {
+    if !is_safe_session_id(parent_id) || !is_safe_session_id(child_id) {
+        return None;
+    }
     let path = ag_dir
         .join("brain")
         .join(parent_id)
@@ -331,6 +347,9 @@ fn read_antigravity_subagent_role(ag_dir: &Path, parent_id: &str, child_id: &str
 }
 
 fn read_antigravity_swarm_title(ag_dir: &Path, parent_id: &str) -> Option<String> {
+    if !is_safe_session_id(parent_id) {
+        return None;
+    }
     let path = ag_dir
         .join("brain")
         .join(parent_id)
@@ -345,6 +364,20 @@ fn read_antigravity_swarm_title(ag_dir: &Path, parent_id: &str) -> Option<String
     } else {
         Some(trimmed.to_string())
     }
+}
+
+fn read_antigravity_transcript_mtime(ag_dir: &Path, conv_id: &str) -> Option<i64> {
+    if !is_safe_session_id(conv_id) {
+        return None;
+    }
+    let path = ag_dir
+        .join("brain")
+        .join(conv_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    let mt = mtime_of(&path)?;
+    Some(now_unix_secs(mt))
 }
 
 struct AgRow {
@@ -365,14 +398,17 @@ fn scan_antigravity(home: &Path, now: SystemTime, out: &mut Vec<AiSession>) {
     };
 
     let now_s = now_unix_secs(now);
+    // Prioritize actively running / non-idle rows FIRST because Antigravity leaves
+    // last_modified_time = '0001-01-01 00:00:00+00:00' on freshly spawned invoke_subagent rows.
     let mut stmt = match conn.prepare(
         "SELECT conversation_id, COALESCE(title, ''), COALESCE(status, ''), \
          COALESCE(agent_name, ''), COALESCE(parent_conversation_id, ''), \
          COALESCE(not_fully_idle, 0), COALESCE(last_modified_time, '') \
          FROM conversation_summaries \
          WHERE COALESCE(killed, 0) = 0 \
-         ORDER BY last_modified_time DESC \
-         LIMIT 96",
+         ORDER BY (CASE WHEN status = 'CASCADE_RUN_STATUS_RUNNING' OR COALESCE(not_fully_idle, 0) != 0 THEN 1 ELSE 0 END) DESC, \
+                  last_modified_time DESC \
+         LIMIT 128",
     ) {
         Ok(s) => s,
         Err(_) => return,
@@ -401,9 +437,13 @@ fn scan_antigravity(home: &Path, now: SystemTime, out: &mut Vec<AiSession>) {
         if id.trim().is_empty() {
             continue;
         }
-        let modified_sec = parse_utc_timestamp_secs(&modified);
+        let parsed_sec = parse_utc_timestamp_secs(&modified).filter(|&ts| ts > 0);
+        let is_live = status == "CASCADE_RUN_STATUS_RUNNING" || not_fully_idle != 0;
+        let modified_sec = parsed_sec
+            .or_else(|| read_antigravity_transcript_mtime(&ag_dir, &id))
+            .or_else(|| is_live.then_some(now_s));
         let age_sec = modified_sec
-            .map(|ts| (now_s - ts).max(0) as u64)
+            .map(|ts| now_s.saturating_sub(ts).max(0) as u64)
             .unwrap_or(999_999);
         let entry = AgRow {
             id: id.clone(),
@@ -447,11 +487,13 @@ fn scan_antigravity(home: &Path, now: SystemTime, out: &mut Vec<AiSession>) {
                 if kid.age_sec < best_age {
                     best_age = kid.age_sec;
                 }
-                let role_name = if !kid.agent_name.trim().is_empty() {
-                    clean_subagent_role(&kid.agent_name)
-                } else if let Some(r) = read_antigravity_subagent_role(&ag_dir, parent_id, &kid.id)
+                // Prefer rich role from subagents/<id>.json (e.g. "HTTP Security Red-Teamer") over generic "research"
+                let role_name = if let Some(r) =
+                    read_antigravity_subagent_role(&ag_dir, parent_id, &kid.id)
                 {
                     r
+                } else if !kid.agent_name.trim().is_empty() {
+                    clean_subagent_role(&kid.agent_name)
                 } else if !kid.title.trim().is_empty() {
                     truncate_label(&kid.title, 28)
                 } else {
@@ -477,7 +519,7 @@ fn scan_antigravity(home: &Path, now: SystemTime, out: &mut Vec<AiSession>) {
                 && ann.as_ref().map(|a| {
                     a.marked_unread
                         || match (p.modified_sec, a.last_view_sec) {
-                            (Some(lmt), Some(view)) => lmt > view + 2,
+                            (Some(lmt), Some(view)) => lmt > view.saturating_add(2),
                             _ => false,
                         }
                 })
@@ -635,14 +677,15 @@ fn scan_opencode(home: &Path, appdata: Option<&Path>, now: SystemTime, out: &mut
         if id.trim().is_empty() {
             continue;
         }
-        // Strictly active: time_busy > time_idle (or time_idle IS NULL) AND recent enough not to be a crashed zombie
         let busy_active = match (time_busy, time_idle) {
             (Some(b), Some(idle)) => {
                 b > idle
-                    && (now_s - unix_ms_or_sec_to_secs(b)).max(0) as u64 <= OPENCODE_STALE_BUSY_CAP_SEC
+                    && now_s.saturating_sub(unix_ms_or_sec_to_secs(b)).max(0) as u64
+                        <= OPENCODE_STALE_BUSY_CAP_SEC
             }
             (Some(b), None) => {
-                (now_s - unix_ms_or_sec_to_secs(b)).max(0) as u64 <= OPENCODE_STALE_BUSY_CAP_SEC
+                now_s.saturating_sub(unix_ms_or_sec_to_secs(b)).max(0) as u64
+                    <= OPENCODE_STALE_BUSY_CAP_SEC
             }
             _ => false,
         };
@@ -651,7 +694,7 @@ fn scan_opencode(home: &Path, appdata: Option<&Path>, now: SystemTime, out: &mut
         } else {
             time_busy.unwrap_or(0)
         };
-        let age_sec = (now_s - unix_ms_or_sec_to_secs(ref_ts)).max(0) as u64;
+        let age_sec = now_s.saturating_sub(unix_ms_or_sec_to_secs(ref_ts)).max(0) as u64;
 
         // Unread completion: finished (time_idle set) within 24h and user hasn't viewed it yet
         let unread_done = !busy_active
@@ -660,7 +703,7 @@ fn scan_opencode(home: &Path, appdata: Option<&Path>, now: SystemTime, out: &mut
                 Some(idle) if idle > 0 => {
                     doorbell != 0
                         || match time_viewed {
-                            Some(v) => idle > v + 1_000,
+                            Some(v) => idle > v.saturating_add(1_000),
                             None => true,
                         }
                 }
@@ -979,13 +1022,20 @@ fn parse_cursor_workspace_project(ws_dir: &Path) -> Option<String> {
 
 fn cursor_storage_dirs(home: Option<&Path>, appdata: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push_unique = |p: PathBuf| {
+        let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(key) {
+            dirs.push(p);
+        }
+    };
     if let Some(ap) = appdata {
-        dirs.push(ap.join("Cursor").join("User").join("workspaceStorage"));
+        push_unique(ap.join("Cursor").join("User").join("workspaceStorage"));
     }
     if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() {
-            dirs.push(
+            push_unique(
                 PathBuf::from(trimmed)
                     .join("Cursor")
                     .join("User")
@@ -994,8 +1044,8 @@ fn cursor_storage_dirs(home: Option<&Path>, appdata: Option<&Path>) -> Vec<PathB
         }
     }
     if let Some(h) = home {
-        dirs.push(h.join(".config").join("Cursor").join("User").join("workspaceStorage"));
-        dirs.push(
+        push_unique(h.join(".config").join("Cursor").join("User").join("workspaceStorage"));
+        push_unique(
             h.join("Library")
                 .join("Application Support")
                 .join("Cursor")

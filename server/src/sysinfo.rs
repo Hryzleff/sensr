@@ -1,4 +1,4 @@
-use crate::platform::{round1, DiskVolume, ProcEntry, RamStats};
+use crate::platform::{round1, strip_exe_suffix, DiskVolume, ProcEntry, RamStats};
 use std::collections::HashMap;
 use std::time::Instant;
 use windows::core::{PCWSTR, PWSTR};
@@ -86,8 +86,8 @@ fn query_disk_volumes() -> Vec<DiskVolume> {
         let root_str = format!("{letter_char}:\\\0");
         let wide: Vec<u16> = root_str.encode_utf16().collect();
         let dtype = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
-        // 3 = DRIVE_FIXED, 4 = DRIVE_REMOTE (e.g. G: mounted drive)
-        if dtype != 3 && dtype != 4 {
+        // 3 = DRIVE_FIXED only (skip DRIVE_REMOTE so asleep SMB/VPN drives cannot stall 1 Hz poller)
+        if dtype != 3 {
             continue;
         }
         let mut free_avail = 0u64;
@@ -122,7 +122,7 @@ fn query_disk_volumes() -> Vec<DiskVolume> {
 
 pub struct ProcessMonitor {
     num_cpus: f64,
-    prev_times: HashMap<u32, u64>,
+    prev_times: HashMap<(u32, u64), u64>,
     prev_instant: Instant,
 }
 
@@ -144,7 +144,7 @@ impl ProcessMonitor {
         let valid_dt = dt_100ns >= 1_000_000.0; // >= 100ms
         self.prev_instant = now;
 
-        let mut new_times: HashMap<u32, u64> = HashMap::with_capacity(256);
+        let mut new_times: HashMap<(u32, u64), u64> = HashMap::with_capacity(256);
         let mut by_name: HashMap<String, (f64, u64, usize)> = HashMap::new();
 
         unsafe {
@@ -175,23 +175,25 @@ impl ProcessMonitor {
                             let mut u = FILETIME::default();
                             let mut cpu_pct = 0.0;
                             if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u).is_ok() {
+                                let key = (pid, ft_to_u64(c));
                                 let total = ft_to_u64(k).saturating_add(ft_to_u64(u));
                                 if valid_dt {
-                                    if let Some(&prev) = self.prev_times.get(&pid) {
+                                    if let Some(&prev) = self.prev_times.get(&key) {
                                         let delta = total.saturating_sub(prev) as f64;
                                         cpu_pct = ((delta / (dt_100ns * self.num_cpus)) * 100.0)
                                             .clamp(0.0, 100.0);
                                     }
                                 }
-                                new_times.insert(pid, total);
+                                new_times.insert(key, total);
                             }
 
                             let mut pmc = PROCESS_MEMORY_COUNTERS {
                                 cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
                                 ..Default::default()
                             };
-                            let ram_mb = if K32GetProcessMemoryInfo(h, &mut pmc, pmc.cb).as_bool() {
-                                (pmc.WorkingSetSize as u64) / (1024 * 1024)
+                            let ram_bytes = if K32GetProcessMemoryInfo(h, &mut pmc, pmc.cb).as_bool()
+                            {
+                                pmc.WorkingSetSize as u64
                             } else {
                                 0
                             };
@@ -200,7 +202,7 @@ impl ProcessMonitor {
 
                             let entry = by_name.entry(name).or_insert((0.0, 0, 0));
                             entry.0 += cpu_pct;
-                            entry.1 += ram_mb;
+                            entry.1 = entry.1.saturating_add(ram_bytes);
                             entry.2 += 1;
                         }
                     }
@@ -217,10 +219,10 @@ impl ProcessMonitor {
 
         let mut list: Vec<ProcEntry> = by_name
             .into_iter()
-            .map(|(name, (cpu, ram, count))| ProcEntry {
+            .map(|(name, (cpu, ram_bytes, count))| ProcEntry {
                 name,
-                cpu_pct: round1(cpu),
-                ram_mb: ram as f64,
+                cpu_pct: round1(cpu.clamp(0.0, 100.0)),
+                ram_mb: round1(ram_bytes as f64 / (1024.0 * 1024.0)),
                 count: count as u32,
             })
             .collect();
@@ -272,12 +274,7 @@ pub fn get_foreground_app() -> Option<String> {
     let mut pid: u32 = 0;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     let exe = process_exe_basename(pid)?;
-    let stem = if exe.len() > 4 && exe[exe.len() - 4..].eq_ignore_ascii_case(".exe") {
-        &exe[..exe.len() - 4]
-    } else {
-        &exe
-    };
-    let stem = stem.trim();
+    let stem = strip_exe_suffix(&exe).trim();
     if stem.is_empty()
         || stem.eq_ignore_ascii_case("ShellHost")
         || stem.eq_ignore_ascii_case("ShellExperienceHost")

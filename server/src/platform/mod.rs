@@ -131,6 +131,14 @@ pub fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
+pub fn strip_exe_suffix(s: &str) -> &str {
+    if s.len() > 4 && s.as_bytes()[s.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &s[..s.len() - 4]
+    } else {
+        s
+    }
+}
+
 pub fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

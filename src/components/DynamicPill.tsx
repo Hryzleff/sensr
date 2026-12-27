@@ -163,6 +163,12 @@ export function DynamicPill({
     }
   }, [scheduleHide])
 
+  const closePill = React.useCallback(() => {
+    clearHideTimer()
+    hoverInsideRef.current = false
+    setOpen(false)
+  }, [clearHideTimer])
+
   // Close when tapping/clicking anywhere outside the pill or trigger handle
   React.useEffect(() => {
     if (!open || pinned) return
@@ -170,13 +176,11 @@ export function DynamicPill({
       const target = e.target as Node | null
       if (!target) return
       if (pillRef.current?.contains(target) || triggerRef.current?.contains(target)) return
-      clearHideTimer()
-      setOpen(false)
+      closePill()
     }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        clearHideTimer()
-        setOpen(false)
+        closePill()
       }
     }
     window.addEventListener("pointerdown", onDown, { capture: true })
@@ -185,7 +189,7 @@ export function DynamicPill({
       window.removeEventListener("pointerdown", onDown, { capture: true })
       window.removeEventListener("keydown", onKey)
     }
-  }, [open, pinned, clearHideTimer])
+  }, [open, pinned, closePill])
 
   React.useEffect(() => () => clearHideTimer(), [clearHideTimer])
 
@@ -458,8 +462,7 @@ export function DynamicPill({
                   size="sm"
                   className="rounded-full"
                   onClick={() => {
-                    clearHideTimer()
-                    setOpen(false)
+                    closePill()
                     onEnterEdit?.()
                   }}
                 >
@@ -471,8 +474,7 @@ export function DynamicPill({
                   size="sm"
                   className="rounded-full"
                   onClick={() => {
-                    clearHideTimer()
-                    setOpen(false)
+                    closePill()
                     onToggleMode()
                   }}
                 >
@@ -487,8 +489,7 @@ export function DynamicPill({
                   size="sm"
                   className="rounded-full"
                   onClick={() => {
-                    clearHideTimer()
-                    setOpen(false)
+                    closePill()
                     onToggleMode()
                   }}
                 >
@@ -541,8 +542,7 @@ export function DynamicPill({
                 size="sm"
                 className="rounded-full"
                 onClick={() => {
-                  clearHideTimer()
-                  setOpen(false)
+                  closePill()
                   onElevate()
                 }}
               >
@@ -558,8 +558,7 @@ export function DynamicPill({
                 size="icon-sm"
                 className="rounded-full"
                 onClick={() => {
-                  clearHideTimer()
-                  setOpen(false)
+                  closePill()
                   onOpenQr()
                 }}
                 aria-label="LAN QR code"

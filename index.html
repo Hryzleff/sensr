@@ -12,11 +12,13 @@
     <title>Sensr</title>
     <script>
       (function () {
-        var t = localStorage.getItem("sensr-theme") || localStorage.getItem("sysmon-theme") || "dark";
-        var r = document.documentElement;
-        r.classList.remove("dark", "oled");
-        if (t === "dark") r.classList.add("dark");
-        if (t === "oled") r.classList.add("dark", "oled");
+        try {
+          var t = localStorage.getItem("sensr-theme") || localStorage.getItem("sysmon-theme") || "dark";
+          var r = document.documentElement;
+          r.classList.remove("dark", "oled");
+          if (t === "dark") r.classList.add("dark");
+          if (t === "oled") r.classList.add("dark", "oled");
+        } catch (e) {}
       })();
     </script>
   </head>

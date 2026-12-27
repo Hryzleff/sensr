@@ -1,4 +1,4 @@
-use crate::platform::{AudioOutput, AudioSession, AudioState};
+use crate::platform::{strip_exe_suffix, AudioOutput, AudioSession, AudioState};
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -38,6 +38,7 @@ struct ComEndpoints {
     render_dev_id: Option<String>,
     render_ep: Option<IAudioEndpointVolume>,
     session_mgr: Option<IAudioSessionManager2>,
+    capture_dev_id: Option<String>,
     capture_ep: Option<IAudioEndpointVolume>,
 }
 
@@ -48,6 +49,7 @@ impl ComEndpoints {
             render_dev_id: None,
             render_ep: None,
             session_mgr: None,
+            capture_dev_id: None,
             capture_ep: None,
         }
     }
@@ -66,7 +68,6 @@ impl AudioHub {
 
         let _ = thread::Builder::new()
             .name("audio".into())
-            .stack_size(256 * 1024)
             .spawn(move || unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 let mut com = ComEndpoints::new();
@@ -123,11 +124,7 @@ impl AudioHub {
 }
 
 fn pretty_app_name(exe: &str) -> String {
-    let stem = if exe.len() > 4 && exe[exe.len() - 4..].eq_ignore_ascii_case(".exe") {
-        &exe[..exe.len() - 4]
-    } else {
-        exe
-    };
+    let stem = strip_exe_suffix(exe);
     match stem.to_ascii_lowercase().as_str() {
         "spotify" => "Spotify".to_string(),
         "chrome" => "Chrome".to_string(),
@@ -218,6 +215,7 @@ unsafe fn ensure_endpoints(com: &mut ComEndpoints, force_refresh: bool) {
         com.render_dev_id = None;
         com.render_ep = None;
         com.session_mgr = None;
+        com.capture_dev_id = None;
         com.capture_ep = None;
     }
     if com.enumerator.is_none() {
@@ -243,12 +241,18 @@ unsafe fn ensure_endpoints(com: &mut ComEndpoints, force_refresh: bool) {
         com.session_mgr = None;
     }
 
-    if com.capture_ep.is_none() {
-        if let Ok(dev) = unsafe { en.GetDefaultAudioEndpoint(eCapture, eCommunications) }
-            .or_else(|_| unsafe { en.GetDefaultAudioEndpoint(eCapture, eConsole) })
-        {
+    if let Ok(dev) = unsafe { en.GetDefaultAudioEndpoint(eCapture, eCommunications) }
+        .or_else(|_| unsafe { en.GetDefaultAudioEndpoint(eCapture, eConsole) })
+    {
+        let cur_id = unsafe { device_id(&dev) };
+        let changed = cur_id != com.capture_dev_id;
+        if changed || com.capture_ep.is_none() {
+            com.capture_dev_id = cur_id;
             com.capture_ep = unsafe { dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }.ok();
         }
+    } else {
+        com.capture_dev_id = None;
+        com.capture_ep = None;
     }
 }
 

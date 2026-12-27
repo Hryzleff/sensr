@@ -6,7 +6,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 // OBS WebSocket v5 event subscriptions: General (1) | Scenes (4) | Outputs (64) = 69
@@ -63,13 +63,14 @@ enum ObsCmd {
     Action {
         action: String,
         scene: Option<String>,
+        expires_at: Instant,
         reply: mpsc::SyncSender<Result<ObsState, String>>,
     },
 }
 
 pub struct ObsHub {
     state: Arc<Mutex<ObsState>>,
-    tx: mpsc::Sender<ObsCmd>,
+    tx: mpsc::SyncSender<ObsCmd>,
 }
 
 impl ObsHub {
@@ -78,13 +79,12 @@ impl ObsHub {
         F: Fn(ObsState) + Send + 'static,
     {
         let state = Arc::new(Mutex::new(ObsState::default()));
-        let (tx, rx) = mpsc::channel::<ObsCmd>();
+        let (tx, rx) = mpsc::sync_channel::<ObsCmd>(8);
         let state_bg = Arc::clone(&state);
         let cfg_path = data_dir.join("obs.json");
 
         let _ = thread::Builder::new()
             .name("obs-ws".into())
-            .stack_size(128 * 1024)
             .spawn(move || {
                 obs_worker_loop(&cfg_path, rx, &state_bg, &on_change);
             });
@@ -93,18 +93,20 @@ impl ObsHub {
     }
 
     pub fn snapshot(&self) -> ObsState {
-        self.state.lock().unwrap().clone()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn command(&self, action: &str, scene: Option<&str>) -> Result<ObsState, String> {
         let (rtx, rrx) = mpsc::sync_channel(1);
+        let expires_at = Instant::now() + Duration::from_millis(2500);
         self.tx
-            .send(ObsCmd::Action {
+            .try_send(ObsCmd::Action {
                 action: action.to_string(),
                 scene: scene.map(str::to_string),
+                expires_at,
                 reply: rtx,
             })
-            .map_err(|e| format!("obs send: {e}"))?;
+            .map_err(|_| "obs command queue busy".to_string())?;
         rrx.recv_timeout(Duration::from_millis(2500))
             .map_err(|_| "obs timeout".to_string())?
     }
@@ -134,7 +136,7 @@ fn publish_obs_state(
     on_change: &dyn Fn(ObsState),
 ) {
     let changed = {
-        let mut g = state_slot.lock().unwrap();
+        let mut g = state_slot.lock().unwrap_or_else(|e| e.into_inner());
         if *g != *cur {
             *g = cur.clone();
             true
@@ -153,37 +155,36 @@ fn obs_worker_loop(
     state_slot: &Arc<Mutex<ObsState>>,
     on_change: &dyn Fn(ObsState),
 ) {
-    let mut prng: u64 = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9E37_79B9_7F4A_7C15)
-        ^ 0xA5A5_5A5A_1234_5678;
-
     loop {
         let cfg = load_obs_config(cfg_path);
-        match connect_and_identify(&cfg, &mut prng) {
+        match connect_and_identify(&cfg) {
             Ok(mut conn) => {
+                // Drain stale commands queued while offline/connecting so expired triggers never fire unexpectedly
+                while let Ok(ObsCmd::Action {
+                    expires_at, reply, ..
+                }) = rx.try_recv()
+                {
+                    let msg = if Instant::now() >= expires_at {
+                        "OBS command expired before connect"
+                    } else {
+                        "OBS reconnecting"
+                    };
+                    let _ = reply.send(Err(msg.to_string()));
+                }
+
                 let mut cur = ObsState {
                     connected: true,
                     ..Default::default()
                 };
                 publish_obs_state(state_slot, &cur, on_change);
 
-                let disconnected = run_connected_session(
-                    &mut conn,
-                    &mut prng,
-                    &rx,
-                    &mut cur,
-                    state_slot,
-                    on_change,
-                );
-                let _ = conn.send_close(&mut prng);
+                let disconnected = run_connected_session(&mut conn, &rx, &mut cur, state_slot, on_change);
+                let _ = conn.send_close();
 
                 let offline = ObsState::default();
                 publish_obs_state(state_slot, &offline, on_change);
 
                 if !disconnected {
-                    // Channel closed; exit thread cleanly
                     return;
                 }
             }
@@ -214,7 +215,6 @@ fn obs_worker_loop(
 /// Returns `true` if the WebSocket disconnected (should retry), `false` if command channel closed.
 fn run_connected_session(
     ws: &mut WsConn,
-    prng: &mut u64,
     rx: &mpsc::Receiver<ObsCmd>,
     cur: &mut ObsState,
     state_slot: &Arc<Mutex<ObsState>>,
@@ -233,7 +233,7 @@ fn run_connected_session(
             "op": 6,
             "d": { "requestType": req_type, "requestId": req_id }
         });
-        if ws.send_text(&msg.to_string(), prng).is_err() {
+        if ws.send_text(&msg.to_string()).is_err() {
             return true;
         }
     }
@@ -242,7 +242,6 @@ fn run_connected_session(
         None;
 
     loop {
-        // Expire stale pending command if OBS never responded
         if let Some((_, _, _, _, sent_at)) = &pending {
             if sent_at.elapsed() >= Duration::from_secs(2) {
                 if let Some((_, _, _, reply, _)) = pending.take() {
@@ -251,14 +250,18 @@ fn run_connected_session(
             }
         }
 
-        // Accept next command if none currently in-flight
         if pending.is_none() {
             match rx.try_recv() {
                 Ok(ObsCmd::Action {
                     action,
                     scene,
+                    expires_at,
                     reply,
                 }) => {
+                    if Instant::now() >= expires_at {
+                        let _ = reply.send(Err("OBS command expired".to_string()));
+                        continue;
+                    }
                     let req_id = format!("cmd-{req_seq}");
                     req_seq += 1;
                     let req_payload = match action.as_str() {
@@ -300,7 +303,7 @@ fn run_connected_session(
                     };
 
                     if let Some(payload) = req_payload {
-                        if ws.send_text(&payload.to_string(), prng).is_err() {
+                        if ws.send_text(&payload.to_string()).is_err() {
                             let _ = reply.send(Err("OBS connection lost".to_string()));
                             return true;
                         }
@@ -313,7 +316,7 @@ fn run_connected_session(
         }
 
         // Poll incoming WebSocket frame (50ms timeout)
-        match ws.read_text_frame(prng) {
+        match ws.read_text_frame() {
             Ok(WsRead::Text(txt)) => {
                 if let Ok(val) = serde_json::from_str::<Value>(&txt) {
                     let op = val.get("op").and_then(Value::as_u64).unwrap_or(99);
@@ -328,7 +331,7 @@ fn run_connected_session(
                                         "op": 6,
                                         "d": { "requestType": "GetSceneList", "requestId": "ev-scn" }
                                     });
-                                    let _ = ws.send_text(&refresh.to_string(), prng);
+                                    let _ = ws.send_text(&refresh.to_string());
                                 }
                             }
                         }
@@ -524,16 +527,10 @@ enum WsRead {
     Closed,
 }
 
-fn next_u32(prng: &mut u64) -> u32 {
-    let mut x = *prng;
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    *prng = x;
-    (x >> 32) as u32
-}
+const MAX_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WS_CONTROL_FRAMES_PER_READ: usize = 16;
 
-fn connect_and_identify(cfg: &ObsConfig, prng: &mut u64) -> Result<WsConn, String> {
+fn connect_and_identify(cfg: &ObsConfig) -> Result<WsConn, String> {
     let addr = format!("{}:{}", cfg.host, cfg.port)
         .to_socket_addrs()
         .map_err(|e| format!("resolve: {e}"))?
@@ -543,14 +540,11 @@ fn connect_and_identify(cfg: &ObsConfig, prng: &mut u64) -> Result<WsConn, Strin
     let mut stream =
         TcpStream::connect_timeout(&addr, Duration::from_millis(300)).map_err(|e| e.to_string())?;
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-    // RFC 6455 opening handshake
+    // RFC 6455 opening handshake using OS CSPRNG nonce
     let mut nonce = [0u8; 16];
-    for chunk in nonce.chunks_exact_mut(4) {
-        chunk.copy_from_slice(&next_u32(prng).to_le_bytes());
-    }
+    crate::fill_random_bytes(&mut nonce).map_err(|e| format!("ws csprng: {e}"))?;
     let client_key = base64_encode(&nonce);
     let expected_accept = ws_accept_key(&client_key);
 
@@ -562,9 +556,16 @@ fn connect_and_identify(cfg: &ObsConfig, prng: &mut u64) -> Result<WsConn, Strin
         .write_all(req.as_bytes())
         .map_err(|e| format!("ws handshake write: {e}"))?;
 
+    // Hard 3s overall deadline for HTTP upgrade handshake
+    let hs_deadline = Instant::now() + Duration::from_secs(3);
     let mut raw = Vec::with_capacity(512);
     let mut tmp = [0u8; 512];
     let hend = loop {
+        let now = Instant::now();
+        if now >= hs_deadline {
+            return Err("ws handshake timeout".to_string());
+        }
+        let _ = stream.set_read_timeout(Some(hs_deadline - now));
         let n = stream
             .read(&mut tmp)
             .map_err(|e| format!("ws handshake read: {e}"))?;
@@ -581,7 +582,7 @@ fn connect_and_identify(cfg: &ObsConfig, prng: &mut u64) -> Result<WsConn, Strin
     };
 
     let head = String::from_utf8_lossy(&raw[..hend]);
-    let mut lines = head.lines();
+    let mut lines = head.split("\r\n");
     let status = lines.next().unwrap_or("");
     if !status.contains(" 101 ") {
         return Err(format!("ws unexpected status: {status}"));
@@ -601,13 +602,14 @@ fn connect_and_identify(cfg: &ObsConfig, prng: &mut u64) -> Result<WsConn, Strin
         return Err("ws accept mismatch".to_string());
     }
 
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut ws = WsConn {
         stream,
         buf: raw[hend..].to_vec(),
     };
 
     // Wait for OBS v5 Op 0 (Hello)
-    let hello_txt = match ws.read_text_frame(prng)? {
+    let hello_txt = match ws.read_text_frame()? {
         WsRead::Text(t) => t,
         _ => return Err("obs expected hello".to_string()),
     };
@@ -631,10 +633,10 @@ fn connect_and_identify(cfg: &ObsConfig, prng: &mut u64) -> Result<WsConn, Strin
     }
 
     let identify = json!({ "op": 1, "d": ident_d });
-    ws.send_text(&identify.to_string(), prng)?;
+    ws.send_text(&identify.to_string())?;
 
     // Wait for OBS v5 Op 2 (Identified)
-    let ident_txt = match ws.read_text_frame(prng)? {
+    let ident_txt = match ws.read_text_frame()? {
         WsRead::Text(t) => t,
         _ => return Err("obs identify failed".to_string()),
     };
@@ -651,7 +653,7 @@ fn connect_and_identify(cfg: &ObsConfig, prng: &mut u64) -> Result<WsConn, Strin
 }
 
 impl WsConn {
-    fn send_frame(&mut self, opcode: u8, payload: &[u8], prng: &mut u64) -> Result<(), String> {
+    fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
         let len = payload.len();
         let mut frame = Vec::with_capacity(14 + len);
         frame.push(0x80 | (opcode & 0x0F));
@@ -664,7 +666,8 @@ impl WsConn {
             frame.push(0x80 | 127);
             frame.extend_from_slice(&(len as u64).to_be_bytes());
         }
-        let mask = next_u32(prng).to_le_bytes();
+        let mut mask = [0u8; 4];
+        crate::fill_random_bytes(&mut mask).map_err(|e| format!("ws mask csprng: {e}"))?;
         frame.extend_from_slice(&mask);
         for (i, &b) in payload.iter().enumerate() {
             frame.push(b ^ mask[i & 3]);
@@ -674,18 +677,25 @@ impl WsConn {
             .map_err(|e| format!("ws write: {e}"))
     }
 
-    fn send_text(&mut self, text: &str, prng: &mut u64) -> Result<(), String> {
-        self.send_frame(0x01, text.as_bytes(), prng)
+    fn send_text(&mut self, text: &str) -> Result<(), String> {
+        self.send_frame(0x01, text.as_bytes())
     }
 
-    fn send_close(&mut self, prng: &mut u64) -> Result<(), String> {
-        self.send_frame(0x08, &[], prng)
+    fn send_close(&mut self) -> Result<(), String> {
+        self.send_frame(0x08, &[])
     }
 
-    fn fill_at_least(&mut self, need: usize, allow_idle_timeout: bool) -> Result<bool, String> {
+    fn fill_at_least(
+        &mut self,
+        need: usize,
+        allow_idle_timeout: bool,
+        deadline: Instant,
+    ) -> Result<bool, String> {
         let mut tmp = [0u8; 4096];
-        let deadline = Instant::now() + Duration::from_secs(2);
         while self.buf.len() < need {
+            if Instant::now() >= deadline {
+                return Err("ws read timeout".to_string());
+            }
             match self.stream.read(&mut tmp) {
                 Ok(0) => return Err("eof".to_string()),
                 Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
@@ -707,12 +717,14 @@ impl WsConn {
         self.buf.drain(..n).collect()
     }
 
-    fn read_text_frame(&mut self, prng: &mut u64) -> Result<WsRead, String> {
+    fn read_text_frame(&mut self) -> Result<WsRead, String> {
         let mut assembled = Vec::new();
         let mut in_fragment = false;
+        let mut control_frames = 0usize;
+        let msg_deadline = Instant::now() + Duration::from_secs(2);
 
         loop {
-            if !self.fill_at_least(2, !in_fragment)? {
+            if !self.fill_at_least(2, !in_fragment, msg_deadline)? {
                 return Ok(WsRead::Timeout);
             }
             let b0 = self.buf[0];
@@ -720,20 +732,29 @@ impl WsConn {
             let fin = (b0 & 0x80) != 0;
             let opcode = b0 & 0x0F;
             let masked = (b1 & 0x80) != 0;
+            // RFC 6455 §5.1: server-to-client frames MUST NOT be masked
+            if masked {
+                return Err("ws server frame masked".to_string());
+            }
             let len_code = (b1 & 0x7F) as usize;
+
+            // RFC 6455 §5.5: control frames MUST NOT be fragmented and payload <= 125 bytes
+            if opcode >= 0x08 && (!fin || len_code > 125) {
+                return Err("ws invalid control frame".to_string());
+            }
 
             let mut header_len = 2usize;
             let payload_len = if len_code < 126 {
                 len_code
             } else if len_code == 126 {
                 header_len += 2;
-                if !self.fill_at_least(header_len, false)? {
+                if !self.fill_at_least(header_len, false, msg_deadline)? {
                     return Err("truncated len16".to_string());
                 }
                 u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize
             } else {
                 header_len += 8;
-                if !self.fill_at_least(header_len, false)? {
+                if !self.fill_at_least(header_len, false, msg_deadline)? {
                     return Err("truncated len64".to_string());
                 }
                 let raw_len = u64::from_be_bytes([
@@ -746,63 +767,62 @@ impl WsConn {
                     self.buf[8],
                     self.buf[9],
                 ]);
-                if raw_len > 4 * 1024 * 1024 {
+                if raw_len > MAX_WS_MESSAGE_BYTES as u64 {
                     return Err("ws frame too large".to_string());
                 }
                 raw_len as usize
             };
 
-            let mask_off = header_len;
-            if masked {
-                header_len += 4;
+            if payload_len > MAX_WS_MESSAGE_BYTES {
+                return Err("ws frame too large".to_string());
             }
             let total = header_len + payload_len;
-            if !self.fill_at_least(total, false)? {
+            if !self.fill_at_least(total, false, msg_deadline)? {
                 return Err("truncated payload".to_string());
             }
 
-            let mask = if masked {
-                [
-                    self.buf[mask_off],
-                    self.buf[mask_off + 1],
-                    self.buf[mask_off + 2],
-                    self.buf[mask_off + 3],
-                ]
-            } else {
-                [0u8; 4]
-            };
             let _ = self.take_bytes(header_len);
-            let mut payload = self.take_bytes(payload_len);
-            if masked {
-                for (i, b) in payload.iter_mut().enumerate() {
-                    *b ^= mask[i & 3];
-                }
-            }
+            let payload = self.take_bytes(payload_len);
 
             match opcode {
                 0x08 => return Ok(WsRead::Closed),
                 0x09 => {
-                    let _ = self.send_frame(0x0A, &payload, prng);
+                    control_frames += 1;
+                    if control_frames > MAX_WS_CONTROL_FRAMES_PER_READ {
+                        return Err("ws excessive control frames".to_string());
+                    }
+                    let _ = self.send_frame(0x0A, &payload);
                 }
-                0x0A => {}
+                0x0A => {
+                    control_frames += 1;
+                    if control_frames > MAX_WS_CONTROL_FRAMES_PER_READ {
+                        return Err("ws excessive control frames".to_string());
+                    }
+                }
                 0x01 | 0x02 => {
-                    if fin && !in_fragment {
+                    if in_fragment {
+                        return Err("ws interleaved data frame".to_string());
+                    }
+                    if fin {
                         return Ok(WsRead::Text(String::from_utf8_lossy(&payload).to_string()));
                     }
                     assembled.clear();
                     assembled.extend_from_slice(&payload);
-                    in_fragment = !fin;
-                    if fin {
-                        return Ok(WsRead::Text(String::from_utf8_lossy(&assembled).to_string()));
-                    }
+                    in_fragment = true;
                 }
                 0x00 => {
+                    if !in_fragment {
+                        return Err("ws unexpected continuation frame".to_string());
+                    }
+                    if assembled.len().saturating_add(payload.len()) > MAX_WS_MESSAGE_BYTES {
+                        return Err("ws assembled message too large".to_string());
+                    }
                     assembled.extend_from_slice(&payload);
                     if fin {
                         return Ok(WsRead::Text(String::from_utf8_lossy(&assembled).to_string()));
                     }
                 }
-                _ => {}
+                _ => return Err(format!("ws unknown opcode: {opcode}")),
             }
         }
     }

@@ -1,4 +1,4 @@
-use crate::platform::RtssInfo;
+use crate::platform::{strip_exe_suffix, RtssInfo};
 use std::collections::VecDeque;
 use windows::core::w;
 use windows::Win32::Foundation::CloseHandle;
@@ -7,6 +7,18 @@ use windows::Win32::System::Memory::{
     MEMORY_BASIC_INFORMATION,
 };
 use windows::Win32::System::SystemInformation::GetTickCount;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn MultiByteToWideChar(
+        code_page: u32,
+        dw_flags: u32,
+        lp_multi_byte_str: *const u8,
+        cb_multi_byte: i32,
+        lp_wide_char_str: *mut u16,
+        cch_wide_char: i32,
+    ) -> i32;
+}
 
 // 'RTSS' multi-character signature in RTSSSharedMemoryV2 header
 const RTSS_SIGNATURE: u32 = 0x5254_5353;
@@ -112,23 +124,52 @@ fn decode_api(flags: u32) -> &'static str {
     }
 }
 
+fn decode_ansi_cp_acp(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if bytes.is_ascii() {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut wide = [0u16; 260];
+    let n = unsafe {
+        MultiByteToWideChar(
+            0, // CP_ACP
+            0,
+            bytes.as_ptr(),
+            bytes.len().min(260) as i32,
+            wide.as_mut_ptr(),
+            wide.len() as i32,
+        )
+    };
+    if n > 0 {
+        String::from_utf16_lossy(&wide[..(n as usize).min(wide.len())])
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
 fn clean_app_name(raw_name: &[u8]) -> String {
     let nul = raw_name
         .iter()
         .position(|&b| b == 0)
         .unwrap_or(raw_name.len());
-    let path = String::from_utf8_lossy(&raw_name[..nul]);
+    let path = decode_ansi_cp_acp(&raw_name[..nul]);
     let base = path.rsplit(['\\', '/']).next().unwrap_or(&path).trim();
-    let stem = if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
-        &base[..base.len() - 4]
-    } else {
-        base
-    };
-    stem.trim().to_string()
+    strip_exe_suffix(base).trim().to_string()
 }
 
-unsafe fn read_u32_at(base: *const u8, offset: usize) -> u32 {
-    unsafe { std::ptr::read_unaligned(base.add(offset) as *const u32) }
+/// Copy bytes out of cross-process shared memory via volatile byte reads (no aliasing `&[u8]` UB).
+unsafe fn volatile_copy_bytes(base: *const u8, offset: usize, dst: &mut [u8]) {
+    for (i, slot) in dst.iter_mut().enumerate() {
+        *slot = unsafe { std::ptr::read_volatile(base.add(offset + i)) };
+    }
+}
+
+unsafe fn read_u32_volatile_at(base: *const u8, offset: usize) -> u32 {
+    let mut b = [0u8; 4];
+    unsafe { volatile_copy_bytes(base, offset, &mut b) };
+    u32::from_le_bytes(b)
 }
 
 fn read_active_entry(foreground_app: Option<&str>) -> Option<RtssSample> {
@@ -164,17 +205,16 @@ fn parse_mapped_rtss(base: *const u8, foreground_app: Option<&str>) -> Option<Rt
     }
     let region_size = mbi.RegionSize;
 
-    let signature = unsafe { read_u32_at(base, 0) };
-    let version = unsafe { read_u32_at(base, 4) };
-    let app_entry_size = unsafe { read_u32_at(base, 8) } as usize;
-    let app_arr_offset = unsafe { read_u32_at(base, 12) } as usize;
-    let app_arr_size = (unsafe { read_u32_at(base, 16) } as usize).min(MAX_APP_ENTRIES);
+    let signature = unsafe { read_u32_volatile_at(base, 0) };
+    let version = unsafe { read_u32_volatile_at(base, 4) };
+    let app_entry_size = unsafe { read_u32_volatile_at(base, 8) } as usize;
+    let app_arr_offset = unsafe { read_u32_volatile_at(base, 12) } as usize;
+    let app_arr_size = (unsafe { read_u32_volatile_at(base, 16) } as usize).min(MAX_APP_ENTRIES);
 
     if signature != RTSS_SIGNATURE || (version >> 16) < 2 || app_entry_size < APP_ENTRY_MIN_SIZE {
         return None;
     }
 
-    let now_tick = unsafe { GetTickCount() };
     let mut best: Option<RtssSample> = None;
 
     for i in 0..app_arr_size {
@@ -191,21 +231,27 @@ fn parse_mapped_rtss(base: *const u8, foreground_app: Option<&str>) -> Option<Rt
             break;
         }
 
-        let pid = unsafe { read_u32_at(base, off) };
+        let pid = unsafe { read_u32_volatile_at(base, off) };
         if pid == 0 {
             continue;
         }
 
-        let flags = unsafe { read_u32_at(base, off + 0x108) };
-        let time0 = unsafe { read_u32_at(base, off + 0x10C) };
-        let time1 = unsafe { read_u32_at(base, off + 0x110) };
-        let frames = unsafe { read_u32_at(base, off + 0x114) };
-        let frame_time_us = unsafe { read_u32_at(base, off + 0x118) };
+        let flags = unsafe { read_u32_volatile_at(base, off + 0x108) };
+        let time0 = unsafe { read_u32_volatile_at(base, off + 0x10C) };
+        let time1 = unsafe { read_u32_volatile_at(base, off + 0x110) };
+        let frames = unsafe { read_u32_volatile_at(base, off + 0x114) };
+        let frame_time_us = unsafe { read_u32_volatile_at(base, off + 0x118) };
 
         if time1 == 0 {
             continue;
         }
-        let age_ms = now_tick.wrapping_sub(time1);
+        // Sample tick AFTER reading time1 and clamp slight clock-ahead races (<1s) to 0ms
+        let now_tick = unsafe { GetTickCount() };
+        let age_ms = if time1.wrapping_sub(now_tick) < 1000 {
+            0
+        } else {
+            now_tick.wrapping_sub(time1)
+        };
         if age_ms > ACTIVE_WINDOW_MS {
             continue;
         }
@@ -235,8 +281,13 @@ fn parse_mapped_rtss(base: *const u8, foreground_app: Option<&str>) -> Option<Rt
             continue;
         }
 
-        let name_bytes = unsafe { std::slice::from_raw_parts(base.add(off + 4), 260) };
-        let app = clean_app_name(name_bytes);
+        let mut name_buf = [0u8; 260];
+        unsafe { volatile_copy_bytes(base, off + 4, &mut name_buf) };
+        // Verify PID stayed stable during copy (basic torn-read guard)
+        if unsafe { read_u32_volatile_at(base, off) } != pid {
+            continue;
+        }
+        let app = clean_app_name(&name_buf);
         if app.is_empty() {
             continue;
         }

@@ -6,7 +6,7 @@ set -eu
 
 REPO="Hryzleff/sensr"
 API_URL="https://api.github.com/repos/$REPO/releases/latest"
-UA="Sensr-Setup/1.4"
+UA="Sensr-Setup/1.5"
 INSTALL_DIR="$HOME/.local/bin"
 
 require_cmd() {
@@ -20,6 +20,7 @@ require_cmd curl
 require_cmd tar
 require_cmd awk
 require_cmd sed
+require_cmd mktemp
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -39,30 +40,47 @@ case "$OS:$ARCH" in
 esac
 
 TMP_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t sensr-setup)"
+STAGED_BIN=""
 cleanup() {
+    if [ -n "$STAGED_BIN" ] && [ -e "$STAGED_BIN" ]; then
+        rm -f "$STAGED_BIN"
+    fi
     rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT INT TERM
+
+CURL_TLS="--proto =https --tlsv1.2 --connect-timeout 15 --max-time 120"
 
 echo ""
 echo "Sensr Installer ($OS $ARCH)"
 echo "---------------------------"
 
 echo "[1/4] Fetching latest release metadata..."
-curl -fsSL -H "User-Agent: $UA" -H "Accept: application/vnd.github+json" \
+# shellcheck disable=SC2086
+curl -fsSL $CURL_TLS -H "User-Agent: $UA" -H "Accept: application/vnd.github+json" \
     -o "$TMP_DIR/release.json" "$API_URL"
 
 TAG="$(tr ',' '\n' < "$TMP_DIR/release.json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-if [ -z "$TAG" ]; then
-    echo "Error: could not determine latest release tag from $API_URL." >&2
-    exit 1
-fi
+case "$TAG" in
+    v[0-9A-Za-z._-]*)
+        if printf '%s' "$TAG" | grep -q '[^0-9A-Za-z._-]'; then
+            echo "Error: unexpected characters in release tag '$TAG'." >&2
+            exit 1
+        fi
+        ;;
+    *)
+        echo "Error: could not determine valid latest release tag from $API_URL." >&2
+        exit 1
+        ;;
+esac
 
 BASE_DL="https://github.com/$REPO/releases/download/$TAG"
 
 echo "[2/4] Downloading $ASSET ($TAG) and SHA256SUMS.txt..."
-curl -fsSL -H "User-Agent: $UA" -o "$TMP_DIR/$ASSET" "$BASE_DL/$ASSET"
-curl -fsSL -H "User-Agent: $UA" -o "$TMP_DIR/SHA256SUMS.txt" "$BASE_DL/SHA256SUMS.txt"
+# shellcheck disable=SC2086
+curl -fsSL $CURL_TLS -H "User-Agent: $UA" -o "$TMP_DIR/$ASSET" "$BASE_DL/$ASSET"
+# shellcheck disable=SC2086
+curl -fsSL $CURL_TLS -H "User-Agent: $UA" -o "$TMP_DIR/SHA256SUMS.txt" "$BASE_DL/SHA256SUMS.txt"
 
 echo "[3/4] Verifying SHA-256 checksum..."
 EXPECTED="$(tr -d '\r' < "$TMP_DIR/SHA256SUMS.txt" | awk -v f="$ASSET" '{ name=$2; sub(/^\*/, "", name); if (name == f) { print tolower($1); exit } }')"
@@ -90,16 +108,18 @@ echo "      Verified: $ACTUAL"
 
 echo "[4/4] Installing to $INSTALL_DIR/sensr..."
 mkdir -p "$TMP_DIR/extract" "$INSTALL_DIR"
-tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR/extract"
+tar --no-same-owner -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR/extract" sensr
 
-if [ ! -f "$TMP_DIR/extract/sensr" ]; then
-    echo "Error: archive $ASSET did not contain a 'sensr' binary at root." >&2
+if [ ! -f "$TMP_DIR/extract/sensr" ] || [ -L "$TMP_DIR/extract/sensr" ]; then
+    echo "Error: archive $ASSET did not contain a regular 'sensr' binary at root." >&2
     exit 1
 fi
 
-cp "$TMP_DIR/extract/sensr" "$INSTALL_DIR/sensr.tmp.$$"
-chmod 755 "$INSTALL_DIR/sensr.tmp.$$"
-mv -f "$INSTALL_DIR/sensr.tmp.$$" "$INSTALL_DIR/sensr"
+STAGED_BIN="$(mktemp "$INSTALL_DIR/.sensr.XXXXXX")"
+cp "$TMP_DIR/extract/sensr" "$STAGED_BIN"
+chmod 755 "$STAGED_BIN"
+mv -f "$STAGED_BIN" "$INSTALL_DIR/sensr"
+STAGED_BIN=""
 
 echo ""
 echo "Sensr $TAG installed to $INSTALL_DIR/sensr"

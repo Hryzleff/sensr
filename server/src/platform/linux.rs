@@ -1311,17 +1311,21 @@ fn apply_pactl_cmd(
     output_id: Option<&str>,
     app_indices: &mut HashMap<String, Vec<u32>>,
 ) {
-    if let Some(oid) = output_id.filter(|s| !s.is_empty()) {
-        let _ = run_cmd_ok("pactl", &["set-default-sink", oid], true);
+    if let Some(oid) = output_id.filter(|s| !s.is_empty() && !s.starts_with('-')) {
+        let valid_sink = run_cmd_stdout("pactl", &["list", "sinks"], true)
+            .map(|s| parse_pactl_sinks(&s, "").iter().any(|o| o.id == oid))
+            .unwrap_or(false);
+        if valid_sink {
+            let _ = run_cmd_ok("pactl", &["set-default-sink", "--", oid], true);
+        }
     }
 
     if let Some(aid) = app_id.filter(|s| !s.is_empty()) {
         let key = aid.to_ascii_lowercase();
-        if !app_indices.contains_key(&key) {
-            if let Some(raw) = run_cmd_stdout("pactl", &["list", "sink-inputs"], true) {
-                let (_, fresh_map) = parse_pactl_sink_inputs(&raw);
-                *app_indices = fresh_map;
-            }
+        // Refresh sink-inputs before applying per-app commands so reused sink-input IDs never hit the wrong app
+        if let Some(raw) = run_cmd_stdout("pactl", &["list", "sink-inputs"], true) {
+            let (_, fresh_map) = parse_pactl_sink_inputs(&raw);
+            *app_indices = fresh_map;
         }
         if let Some(indices) = app_indices.get(&key) {
             for &idx in indices {
@@ -1516,8 +1520,13 @@ fn exec_playerctl_cmd(
     selected_source_id: &mut Option<String>,
 ) -> (mpsc::SyncSender<MediaState>, bool) {
     let run_target = |subcmd: &str, sel: &Option<String>| {
-        if let Some(p) = sel.as_deref() {
-            let _ = run_cmd_ok("playerctl", &["-p", p, subcmd], false);
+        if let Some(p) = sel.as_deref().filter(|p| !p.is_empty() && !p.starts_with('-')) {
+            let valid = run_cmd_stdout("playerctl", &["-l"], false)
+                .map(|raw| raw.lines().any(|l| l.trim() == p))
+                .unwrap_or(false);
+            if valid {
+                let _ = run_cmd_ok("playerctl", &["-p", p, subcmd], false);
+            }
         } else {
             let _ = run_cmd_ok("playerctl", &[subcmd], false);
         }
@@ -1599,15 +1608,15 @@ fn percent_decode_file_url(url: &str) -> Option<PathBuf> {
     String::from_utf8(decoded).ok().map(PathBuf::from)
 }
 
-fn detect_image_mime(bytes: &[u8]) -> String {
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        "image/png".to_string()
+        Some("image/png")
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        "image/jpeg".to_string()
+        Some("image/jpeg")
     } else if bytes.starts_with(b"RIFF") && bytes.len() > 12 && &bytes[8..12] == b"WEBP" {
-        "image/webp".to_string()
+        Some("image/webp")
     } else {
-        "image/jpeg".to_string()
+        None
     }
 }
 
@@ -1707,13 +1716,19 @@ fn poll_mpris_state(
                 .filter(|m| m.is_file() && m.len() > 0 && m.len() <= 8 * 1024 * 1024)
                 .and_then(|_| fs::read(&path).ok());
             if let Some(bytes) = loaded {
-                let content_type = detect_image_mime(&bytes);
-                *current_thumb_ver = hash_bytes_js_safe(&bytes);
-                if let Ok(mut g) = thumb_lock.lock() {
-                    *g = Some(MediaThumb {
-                        content_type,
-                        bytes,
-                    });
+                if let Some(mime) = detect_image_mime(&bytes) {
+                    *current_thumb_ver = hash_bytes_js_safe(&bytes);
+                    if let Ok(mut g) = thumb_lock.lock() {
+                        *g = Some(MediaThumb {
+                            content_type: mime.to_string(),
+                            bytes,
+                        });
+                    }
+                } else {
+                    *current_thumb_ver = 0;
+                    if let Ok(mut g) = thumb_lock.lock() {
+                        *g = None;
+                    }
                 }
             } else {
                 *current_thumb_ver = 0;
@@ -1860,7 +1875,7 @@ impl ProcessMonitor {
             .into_iter()
             .map(|(name, (cpu, ram, count))| ProcEntry {
                 name,
-                cpu_pct: round1(cpu),
+                cpu_pct: round1(cpu.clamp(0.0, 100.0)),
                 ram_mb: round1(ram),
                 count,
             })
@@ -2295,10 +2310,25 @@ extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
     SHUTDOWN.store(true, Ordering::SeqCst);
 }
 
+pub fn local_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let s = std::str::from_utf8(&buf[..nul]).ok()?.trim();
+    if s.is_empty() || !s.is_ascii() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
 pub fn run_main_loop(
     port: u16,
     lan_url_fn: fn(u16) -> String,
-    auth_token: Option<String>,
+    auth: Arc<crate::AuthManager>,
     open_on_start: bool,
 ) {
     let local_url = format!("http://127.0.0.1:{port}");
@@ -2306,8 +2336,8 @@ pub fn run_main_loop(
     println!("Sensr running:");
     println!("  Local: {local_url}");
     println!("  LAN:   {lan_url}");
-    if let Some(tok) = &auth_token {
-        println!("  Pair:  {lan_url}/?token={tok}");
+    if let Some((code, ttl)) = auth.mint_pair_code() {
+        println!("  Pair:  {lan_url}/?pair={code} (single-use, {}m)", ttl / 60);
     } else {
         println!("  Auth:  disabled (--no-auth)");
     }
@@ -2350,23 +2380,40 @@ pub fn system_power_action(action: &str) -> Result<(), String> {
             }
         }
         "monitor_off" => {
-            let _ = thread::Builder::new()
+            // Only use genuine wakeable DPMS/power-standby tools (never `wlr-randr --off` which unplugs displays)
+            let has_dpms = find_in_path("hyprctl").is_some()
+                || find_in_path("swaymsg").is_some()
+                || find_in_path("wlopm").is_some()
+                || find_in_path("xset").is_some();
+            if !has_dpms {
+                return Err("monitor_off failed: no hyprctl/swaymsg/wlopm/xset found".to_string());
+            }
+            thread::Builder::new()
                 .name("mon-off".into())
-                .stack_size(64 * 1024)
                 .spawn(|| {
                     thread::sleep(Duration::from_millis(150));
+                    if run_cmd_ok("hyprctl", &["dispatch", "dpms", "off"], false) {
+                        return;
+                    }
+                    if run_cmd_ok("swaymsg", &["output * power off"], false) {
+                        return;
+                    }
+                    if run_cmd_ok("wlopm", &["--off", "*"], false) {
+                        return;
+                    }
                     let _ = run_cmd_ok("xset", &["dpms", "force", "off"], false);
-                });
+                })
+                .map_err(|e| format!("monitor_off spawn failed: {e}"))?;
             Ok(())
         }
         "sleep" => {
-            let _ = thread::Builder::new()
+            thread::Builder::new()
                 .name("sys-sleep".into())
-                .stack_size(64 * 1024)
                 .spawn(|| {
                     thread::sleep(Duration::from_millis(150));
                     let _ = run_cmd_ok("systemctl", &["suspend"], false);
-                });
+                })
+                .map_err(|e| format!("sleep spawn failed: {e}"))?;
             Ok(())
         }
         _ => Err(format!("unknown action: {action}")),
@@ -2390,6 +2437,7 @@ pub fn detect_lan_ip() -> String {
 
             let flags = ifa.ifa_flags;
             if (flags & (libc::IFF_UP as libc::c_uint)) == 0
+                || (flags & (libc::IFF_RUNNING as libc::c_uint)) == 0
                 || (flags & (libc::IFF_LOOPBACK as libc::c_uint)) != 0
             {
                 continue;
@@ -2505,13 +2553,7 @@ pub fn process_memory_mb() -> (f64, f64) {
 }
 
 // ============================================================================
-// 17. trim_working_set (no-op on Linux)
-// ============================================================================
-
-pub fn trim_working_set() {}
-
-// ============================================================================
-// 18. Local Date/Time Helpers (libc::localtime_r & libc::mktime)
+// 17. Local Date/Time Helpers (libc::localtime_r & libc::mktime)
 // ============================================================================
 
 pub fn today_ymd_string() -> String {
@@ -2579,7 +2621,10 @@ pub fn manage_autostart(enable: bool) -> Result<(), String> {
     if enable {
         let exe = env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
         let exe_str = exe.to_string_lossy();
-        let escaped_exe = exe_str.replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped_exe = exe_str
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%");
 
         let has_systemd_user = find_in_path("systemctl").is_some()
             && run_cmd_ok("systemctl", &["--user", "daemon-reload"], false);

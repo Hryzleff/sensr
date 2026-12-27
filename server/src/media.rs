@@ -36,7 +36,6 @@ impl MediaHub {
 
         let _ = thread::Builder::new()
             .name("media".into())
-            .stack_size(256 * 1024)
             .spawn(move || unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 let mut smtc: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
@@ -67,7 +66,7 @@ impl MediaHub {
                     };
 
                     let media = read_media(
-                        &smtc,
+                        &mut smtc,
                         &mut selected_source_id,
                         &mut last_track_key,
                         &mut current_thumb_ver,
@@ -146,18 +145,16 @@ fn friendly_app_name(aumid: &str) -> String {
         .to_string()
 }
 
-fn detect_image_mime(bytes: &[u8], hinted: &str) -> String {
-    if !hinted.is_empty() && hinted.starts_with("image/") {
-        return hinted.to_string();
-    }
+/// Strictly sniff PNG/JPEG/WEBP magic bytes (never trust arbitrary SMTC ContentType like image/svg+xml).
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        "image/png".to_string()
+        Some("image/png")
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        "image/jpeg".to_string()
+        Some("image/jpeg")
     } else if bytes.starts_with(b"RIFF") && bytes.len() > 12 && &bytes[8..12] == b"WEBP" {
-        "image/webp".to_string()
+        Some("image/webp")
     } else {
-        "image/jpeg".to_string()
+        None
     }
 }
 
@@ -186,7 +183,7 @@ fn resolve_target_session(
     if let Some(sel) = selected_source_id.as_deref() {
         if let Ok(list) = mgr.GetSessions() {
             let count = list.Size().unwrap_or(0);
-            let mut fallback: Option<GlobalSystemMediaTransportControlsSession> = None;
+            let mut best: Option<(u8, GlobalSystemMediaTransportControlsSession)> = None;
             for i in 0..count {
                 if let Ok(s) = list.GetAt(i) {
                     let id = s
@@ -197,14 +194,22 @@ fn resolve_target_session(
                         if is_session_playing(&s) {
                             return Some(s);
                         }
-                        if fallback.is_none() {
-                            fallback = Some(s);
+                        let has_title = s
+                            .TryGetMediaPropertiesAsync()
+                            .ok()
+                            .and_then(|op| op.get().ok())
+                            .and_then(|p| p.Title().ok())
+                            .map(|t| !t.to_string().trim().is_empty())
+                            .unwrap_or(false);
+                        let rank = if has_title { 2 } else { 1 };
+                        if best.as_ref().map(|(r, _)| rank > *r).unwrap_or(true) {
+                            best = Some((rank, s));
                         }
                     }
                 }
             }
-            if fallback.is_some() {
-                return fallback;
+            if let Some((_, s)) = best {
+                return Some(s);
             }
         }
     }
@@ -216,18 +221,17 @@ fn resolve_target_session(
 }
 
 fn read_media(
-    smtc: &Option<GlobalSystemMediaTransportControlsSessionManager>,
+    smtc: &mut Option<GlobalSystemMediaTransportControlsSessionManager>,
     selected_source_id: &mut Option<String>,
     last_track_key: &mut String,
     current_thumb_ver: &mut u64,
     recheck_ticks: &mut u8,
     thumb_store: &Arc<Mutex<Option<MediaThumb>>>,
 ) -> MediaState {
-    let Some(mgr) = smtc else {
+    let Some(mgr) = smtc.as_ref() else {
         return MediaState::default();
     };
 
-    // Collect all active SMTC sessions & deduplicate by AUMID
     struct SessionEntry {
         id: String,
         name: String,
@@ -237,8 +241,14 @@ fn read_media(
         props: Option<windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties>,
     }
 
+    let Ok(list) = mgr.GetSessions() else {
+        // Re-acquire SMTC manager on next tick if Explorer/ShellExperienceHost restarted
+        *smtc = None;
+        return MediaState::default();
+    };
+
     let mut entries: Vec<SessionEntry> = Vec::new();
-    if let Ok(list) = mgr.GetSessions() {
+    {
         let count = list.Size().unwrap_or(0);
         for i in 0..count {
             let Ok(s) = list.GetAt(i) else { continue };
@@ -341,8 +351,7 @@ fn read_media(
         *recheck_ticks = 4;
     }
 
-    let should_fetch =
-        track_changed || *recheck_ticks > 0 || (*current_thumb_ver == 0 && !title.is_empty());
+    let should_fetch = track_changed || *recheck_ticks > 0;
     if should_fetch {
         if *recheck_ticks > 0 {
             *recheck_ticks -= 1;
@@ -354,10 +363,6 @@ fn read_media(
             if size == 0 || size > 2 * 1024 * 1024 {
                 return None;
             }
-            let hinted = stream
-                .ContentType()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
             let reader = DataReader::CreateDataReader(&stream).ok()?;
             let loaded = reader.LoadAsync(size as u32).ok()?.get().ok()?;
             if loaded == 0 {
@@ -365,7 +370,7 @@ fn read_media(
             }
             let mut bytes = vec![0u8; loaded as usize];
             reader.ReadBytes(&mut bytes).ok()?;
-            let content_type = detect_image_mime(&bytes, &hinted);
+            let content_type = detect_image_mime(&bytes)?.to_string();
             let hash = hash_bytes_js_safe(&bytes);
             Some((MediaThumb { bytes, content_type }, hash))
         });

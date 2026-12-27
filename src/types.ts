@@ -252,5 +252,4 @@ export interface HealthResponse {
   lanUrl?: string
   port?: number
   authEnabled?: boolean
-  pairUrl?: string
 }
