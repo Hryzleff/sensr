@@ -131,12 +131,14 @@ export interface AiSubagent {
   status: "running" | "waiting"
 }
 
+export type AiSessionStatus = "active" | "background" | "done"
+
 export interface AiSession {
   id: string
   tool: string
   title?: string
   project: string
-  status: "active" | "recent" | string
+  status: AiSessionStatus | "recent" | string
   updatedAgoSec: number
   cpuPct?: number | null
   ramMb?: number | null

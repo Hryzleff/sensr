@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const ACTIVE_FILE_THRESHOLD_SEC: u64 = 90;
 const SUBAGENT_WAITING_THRESHOLD_SEC: u64 = 120;
 const OPENCODE_STALE_BUSY_CAP_SEC: u64 = 7_200;
+const UNREAD_DONE_MAX_AGE_SEC: u64 = 86_400;
 const CACHE_TTL_SEC: u64 = 2;
 const MAX_SESSIONS: usize = 8;
 const MAX_SUBAGENTS: usize = 8;
@@ -30,7 +31,7 @@ pub struct AiSession {
     pub tool: String,
     pub title: String,
     pub project: String,
-    pub status: &'static str, // always "active"
+    pub status: &'static str, // "active" | "background" | "done"
     pub updated_ago_sec: u64,
     pub cpu_pct: Option<f64>,
     pub ram_mb: Option<f64>,
@@ -283,10 +284,36 @@ fn parse_pbtxt_title(text: &str) -> Option<String> {
     None
 }
 
-fn read_antigravity_annotation_title(ag_dir: &Path, conv_id: &str) -> Option<String> {
+struct AgAnnotation {
+    title: Option<String>,
+    last_view_sec: Option<i64>,
+    marked_unread: bool,
+}
+
+fn parse_pbtxt_annotation(text: &str) -> AgAnnotation {
+    let title = parse_pbtxt_title(text);
+    let last_view_sec = text.find("last_user_view_time:{").and_then(|pos| {
+        let rest = &text[pos..];
+        let sec_pos = rest.find("seconds:")?;
+        let digits: String = rest[sec_pos + 8..]
+            .chars()
+            .skip_while(|c| c.is_ascii_whitespace())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        digits.parse::<i64>().ok()
+    });
+    let marked_unread = text.contains("marked_as_unread:true");
+    AgAnnotation {
+        title,
+        last_view_sec,
+        marked_unread,
+    }
+}
+
+fn read_antigravity_annotation(ag_dir: &Path, conv_id: &str) -> Option<AgAnnotation> {
     let path = ag_dir.join("annotations").join(format!("{conv_id}.pbtxt"));
     let raw = read_prefix(&path, 1024)?;
-    parse_pbtxt_title(&raw)
+    Some(parse_pbtxt_annotation(&raw))
 }
 
 fn read_antigravity_subagent_role(ag_dir: &Path, parent_id: &str, child_id: &str) -> Option<String> {
@@ -326,6 +353,7 @@ struct AgRow {
     status: String,
     agent_name: String,
     not_fully_idle: bool,
+    modified_sec: Option<i64>,
     age_sec: u64,
 }
 
@@ -373,7 +401,8 @@ fn scan_antigravity(home: &Path, now: SystemTime, out: &mut Vec<AiSession>) {
         if id.trim().is_empty() {
             continue;
         }
-        let age_sec = parse_utc_timestamp_secs(&modified)
+        let modified_sec = parse_utc_timestamp_secs(&modified);
+        let age_sec = modified_sec
             .map(|ts| (now_s - ts).max(0) as u64)
             .unwrap_or(999_999);
         let entry = AgRow {
@@ -382,6 +411,7 @@ fn scan_antigravity(home: &Path, now: SystemTime, out: &mut Vec<AiSession>) {
             status,
             agent_name,
             not_fully_idle: not_fully_idle != 0,
+            modified_sec,
             age_sec,
         };
         if !parent_id.is_empty() {
@@ -392,12 +422,13 @@ fn scan_antigravity(home: &Path, now: SystemTime, out: &mut Vec<AiSession>) {
         }
     }
 
-    // Build strictly active top-level sessions with nested active subagents
+    // Build top-level sessions with 3 clear states: active | background | done (unread)
     for (parent_id, p) in &parents {
         if child_ids.contains(parent_id) {
             continue;
         }
-        let parent_running = p.status == "CASCADE_RUN_STATUS_RUNNING" || p.not_fully_idle;
+        let agent_running = p.status == "CASCADE_RUN_STATUS_RUNNING";
+        let bg_waiting = !agent_running && p.not_fully_idle;
 
         let mut nested: Vec<AiSubagent> = Vec::new();
         let mut has_running_child = false;
@@ -407,7 +438,7 @@ fn scan_antigravity(home: &Path, now: SystemTime, out: &mut Vec<AiSession>) {
             for kid in kids {
                 let kid_running = kid.status == "CASCADE_RUN_STATUS_RUNNING" || kid.not_fully_idle;
                 let kid_recent_waiting = kid.age_sec < SUBAGENT_WAITING_THRESHOLD_SEC;
-                if !kid_running && !(parent_running && kid_recent_waiting) {
+                if !kid_running && !((agent_running || bg_waiting) && kid_recent_waiting) {
                     continue;
                 }
                 if kid_running {
@@ -434,10 +465,28 @@ fn scan_antigravity(home: &Path, now: SystemTime, out: &mut Vec<AiSession>) {
             }
         }
 
-        // Strictly active only!
-        if !parent_running && !has_running_child {
-            continue;
-        }
+        let ann = read_antigravity_annotation(&ag_dir, parent_id);
+
+        let session_status: &'static str = if agent_running || has_running_child {
+            "active"
+        } else if bg_waiting {
+            "background"
+        } else {
+            // Finished & idle: show as "done" ONLY while unread (finished after user last viewed chat)
+            let is_unread_done = p.age_sec < UNREAD_DONE_MAX_AGE_SEC
+                && ann.as_ref().map(|a| {
+                    a.marked_unread
+                        || match (p.modified_sec, a.last_view_sec) {
+                            (Some(lmt), Some(view)) => lmt > view + 2,
+                            _ => false,
+                        }
+                })
+                .unwrap_or(false);
+            if !is_unread_done {
+                continue;
+            }
+            "done"
+        };
 
         // Sort running subagents first, then name
         nested.sort_by(|a, b| {
@@ -449,8 +498,8 @@ fn scan_antigravity(home: &Path, now: SystemTime, out: &mut Vec<AiSession>) {
 
         let raw_title = if !p.title.trim().is_empty() {
             p.title.trim().to_string()
-        } else if let Some(ann) = read_antigravity_annotation_title(&ag_dir, parent_id) {
-            ann
+        } else if let Some(ann_title) = ann.and_then(|a| a.title) {
+            ann_title
         } else if let Some(swarm_title) = read_antigravity_swarm_title(&ag_dir, parent_id) {
             swarm_title
         } else {
@@ -463,7 +512,7 @@ fn scan_antigravity(home: &Path, now: SystemTime, out: &mut Vec<AiSession>) {
             tool: "Antigravity".to_string(),
             title: clean_title.clone(),
             project: clean_title,
-            status: "active",
+            status: session_status,
             updated_ago_sec: best_age,
             cpu_pct: None,
             ram_mb: None,
@@ -486,6 +535,7 @@ struct OpenCodeRow {
     directory: String,
     agent: String,
     busy_active: bool,
+    unread_done: bool,
     time_busy_ms: i64,
     age_sec: u64,
 }
@@ -527,7 +577,8 @@ fn scan_opencode(home: &Path, appdata: Option<&Path>, now: SystemTime, out: &mut
     // so we MUST NOT filter out `time_suspended IS NOT NULL`!
     let mut stmt = match conn.prepare(
         "SELECT id, COALESCE(parent_id, ''), COALESCE(title, ''), COALESCE(directory, ''), \
-         COALESCE(agent, ''), time_busy, time_idle, COALESCE(time_updated, 0) \
+         COALESCE(agent, ''), time_busy, time_idle, COALESCE(time_updated, 0), \
+         time_viewed, COALESCE(doorbell, 0) \
          FROM session_v2 \
          WHERE time_archived IS NULL \
          ORDER BY time_updated DESC \
@@ -546,7 +597,20 @@ fn scan_opencode(home: &Path, appdata: Option<&Path>, now: SystemTime, out: &mut
         let time_busy: Option<i64> = row.get(5)?;
         let time_idle: Option<i64> = row.get(6)?;
         let time_updated: i64 = row.get(7)?;
-        Ok((id, parent_id, title, directory, agent, time_busy, time_idle, time_updated))
+        let time_viewed: Option<i64> = row.get(8)?;
+        let doorbell: i64 = row.get(9)?;
+        Ok((
+            id,
+            parent_id,
+            title,
+            directory,
+            agent,
+            time_busy,
+            time_idle,
+            time_updated,
+            time_viewed,
+            doorbell,
+        ))
     }) {
         Ok(it) => it,
         Err(_) => return,
@@ -556,7 +620,18 @@ fn scan_opencode(home: &Path, appdata: Option<&Path>, now: SystemTime, out: &mut
     let mut children_by_parent: HashMap<String, Vec<OpenCodeRow>> = HashMap::new();
 
     for item in rows_iter.flatten() {
-        let (id, parent_id, title, directory, agent, time_busy, time_idle, time_updated) = item;
+        let (
+            id,
+            parent_id,
+            title,
+            directory,
+            agent,
+            time_busy,
+            time_idle,
+            time_updated,
+            time_viewed,
+            doorbell,
+        ) = item;
         if id.trim().is_empty() {
             continue;
         }
@@ -578,12 +653,27 @@ fn scan_opencode(home: &Path, appdata: Option<&Path>, now: SystemTime, out: &mut
         };
         let age_sec = (now_s - unix_ms_or_sec_to_secs(ref_ts)).max(0) as u64;
 
+        // Unread completion: finished (time_idle set) within 24h and user hasn't viewed it yet
+        let unread_done = !busy_active
+            && age_sec < UNREAD_DONE_MAX_AGE_SEC
+            && match time_idle {
+                Some(idle) if idle > 0 => {
+                    doorbell != 0
+                        || match time_viewed {
+                            Some(v) => idle > v + 1_000,
+                            None => true,
+                        }
+                }
+                _ => false,
+            };
+
         let row = OpenCodeRow {
             id: id.clone(),
             title,
             directory,
             agent,
             busy_active,
+            unread_done,
             time_busy_ms: time_busy.unwrap_or(0),
             age_sec,
         };
@@ -631,9 +721,13 @@ fn scan_opencode(home: &Path, appdata: Option<&Path>, now: SystemTime, out: &mut
             }
         }
 
-        if !p.busy_active && !has_busy_child {
+        let session_status: &'static str = if p.busy_active || has_busy_child {
+            "active"
+        } else if p.unread_done {
+            "done"
+        } else {
             continue;
-        }
+        };
         nested.sort_by(|a, b| {
             let a_run = a.status == "running";
             let b_run = b.status == "running";
@@ -655,7 +749,7 @@ fn scan_opencode(home: &Path, appdata: Option<&Path>, now: SystemTime, out: &mut
             tool: "OpenCode".to_string(),
             title: clean_title.clone(),
             project: clean_title,
-            status: "active",
+            status: session_status,
             updated_ago_sec: best_age,
             cpu_pct: None,
             ram_mb: None,
@@ -985,10 +1079,17 @@ fn scan_all_sessions(top_processes: &[ProcEntry]) -> Vec<AiSession> {
     }
     scan_cursor(home.as_deref(), appdata.as_deref(), top_processes, now, &mut sessions);
 
-    // Sort newest activity first, then deterministic id
+    // Sort: active -> background -> done, then newest activity first, then deterministic id
+    let rank = |s: &str| match s {
+        "active" => 0u8,
+        "background" => 1u8,
+        "done" => 2u8,
+        _ => 3u8,
+    };
     sessions.sort_by(|a, b| {
-        a.updated_ago_sec
-            .cmp(&b.updated_ago_sec)
+        rank(a.status)
+            .cmp(&rank(b.status))
+            .then_with(|| a.updated_ago_sec.cmp(&b.updated_ago_sec))
             .then_with(|| a.id.cmp(&b.id))
     });
 
@@ -1002,7 +1103,10 @@ fn scan_all_sessions(top_processes: &[ProcEntry]) -> Vec<AiSession> {
     ];
     for (tool_name, exes) in tool_procs {
         if let Some((cpu, ram)) = find_process_stats(top_processes, exes) {
-            if let Some(s) = sessions.iter_mut().find(|s| s.tool == tool_name) {
+            if let Some(s) = sessions
+                .iter_mut()
+                .find(|s| s.tool == tool_name && s.status != "done")
+            {
                 s.cpu_pct = Some(cpu);
                 s.ram_mb = Some(ram);
             }
@@ -1051,12 +1155,14 @@ mod tests {
             "CREATE TABLE session_v2 (
                 id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT, agent TEXT,
                 time_busy INTEGER, time_idle INTEGER, time_updated INTEGER,
+                time_viewed INTEGER, doorbell INTEGER,
                 time_archived INTEGER, time_suspended INTEGER
             );",
         )
         .unwrap();
+        // Active session with time_suspended set
         conn.execute(
-            "INSERT INTO session_v2 VALUES (?1, NULL, ?2, ?3, 'build', ?4, NULL, ?5, NULL, ?6)",
+            "INSERT INTO session_v2 VALUES (?1, NULL, ?2, ?3, 'build', ?4, NULL, ?5, NULL, 0, NULL, ?6)",
             rusqlite::params![
                 "ses_active",
                 "Как ИИ стать лучше",
@@ -1067,8 +1173,9 @@ mod tests {
             ],
         )
         .unwrap();
+        // Same-turn child subagent
         conn.execute(
-            "INSERT INTO session_v2 VALUES (?1, 'ses_active', ?2, ?3, 'general', ?4, ?5, ?5, NULL, NULL)",
+            "INSERT INTO session_v2 VALUES (?1, 'ses_active', ?2, ?3, 'general', ?4, ?5, ?5, ?5, 0, NULL, NULL)",
             rusqlite::params![
                 "ses_child_done",
                 "Загадать число 1-100",
@@ -1078,8 +1185,21 @@ mod tests {
             ],
         )
         .unwrap();
+        // Finished & unread (time_idle > time_viewed) -> should appear as "done"
         conn.execute(
-            "INSERT INTO session_v2 VALUES (?1, NULL, 'Old Idle', ?2, 'build', ?3, ?4, ?4, NULL, NULL)",
+            "INSERT INTO session_v2 VALUES (?1, NULL, 'Unread Finished', ?2, 'build', ?3, ?4, ?4, ?5, 0, NULL, NULL)",
+            rusqlite::params![
+                "ses_unread_done",
+                "C:/Users/mgnrk",
+                now_ms - 40_000,
+                now_ms - 10_000,
+                now_ms - 35_000
+            ],
+        )
+        .unwrap();
+        // Finished & already viewed (time_viewed == time_idle, doorbell == 0) -> should NOT appear
+        conn.execute(
+            "INSERT INTO session_v2 VALUES (?1, NULL, 'Old Viewed', ?2, 'build', ?3, ?4, ?4, ?4, 0, NULL, NULL)",
             rusqlite::params![
                 "ses_old",
                 "C:/Users/mgnrk",
@@ -1094,11 +1214,25 @@ mod tests {
         scan_opencode(&tmp, None, SystemTime::now(), &mut out);
         let _ = fs::remove_dir_all(&tmp);
 
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].tool, "OpenCode");
-        assert_eq!(out[0].title, "Как ИИ стать лучше");
-        assert_eq!(out[0].subagents.len(), 1);
-        assert_eq!(out[0].subagents[0].name, "general: Загадать число 1-100");
-        assert_eq!(out[0].subagents[0].status, "waiting");
+        assert_eq!(out.len(), 2);
+        let active = out.iter().find(|s| s.id == "opencode:ses_active").unwrap();
+        assert_eq!(active.status, "active");
+        assert_eq!(active.title, "Как ИИ стать лучше");
+        assert_eq!(active.subagents.len(), 1);
+        assert_eq!(active.subagents[0].name, "general: Загадать число 1-100");
+        assert_eq!(active.subagents[0].status, "waiting");
+
+        let done = out.iter().find(|s| s.id == "opencode:ses_unread_done").unwrap();
+        assert_eq!(done.status, "done");
+        assert_eq!(done.title, "Unread Finished");
+    }
+
+    #[test]
+    fn parses_antigravity_pbtxt_view_time_and_unread() {
+        let pb = r#"title:"CPU Temp"  last_user_view_time:{seconds:1798326948  nanos:994000000}  marked_as_unread:true"#;
+        let ann = parse_pbtxt_annotation(pb);
+        assert_eq!(ann.title.as_deref(), Some("CPU Temp"));
+        assert_eq!(ann.last_view_sec, Some(1_798_326_948));
+        assert!(ann.marked_unread);
     }
 }

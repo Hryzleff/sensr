@@ -7,6 +7,7 @@ import {
   CheckIcon,
   ClockIcon,
   CommandIcon,
+  CheckCircle2Icon,
   CpuIcon,
   CornerDownRightIcon,
   FanIcon,
@@ -2850,7 +2851,7 @@ const ActionsWidget = React.memo(function ActionsWidget({
 })
 
 /* ============================================================================
- * 15. AI Agents Widget — strictly active coding agent sessions + nested subagents
+ * 15. AI Agents Widget — active, background task, and unread done sessions
  * ==========================================================================*/
 const EMPTY_AI_SESSIONS: AiSession[] = []
 
@@ -2876,14 +2877,31 @@ const AiSessionsWidget = React.memo(function AiSessionsWidget({
 
   const rawSessions = snapshot?.aiSessions ?? EMPTY_AI_SESSIONS
   const sessions = React.useMemo(
-    () => rawSessions.filter((s) => s.status === "active"),
+    () =>
+      rawSessions.filter(
+        (s) => s.status === "active" || s.status === "background" || s.status === "done"
+      ),
     [rawSessions]
   )
-  const activeCount = sessions.length
-  const totalSubagents = React.useMemo(
-    () => sessions.reduce((acc, s) => acc + (s.subagents?.length ?? 0), 0),
+  const activeCount = React.useMemo(
+    () => sessions.filter((s) => s.status === "active").length,
     [sessions]
   )
+  const bgCount = React.useMemo(
+    () => sessions.filter((s) => s.status === "background").length,
+    [sessions]
+  )
+  const doneCount = React.useMemo(
+    () => sessions.filter((s) => s.status === "done").length,
+    [sessions]
+  )
+  const headerSummary = React.useMemo(() => {
+    const parts: string[] = []
+    if (activeCount > 0) parts.push(`${activeCount} active`)
+    if (bgCount > 0) parts.push(`${bgCount} bg`)
+    if (doneCount > 0) parts.push(`${doneCount} done`)
+    return parts.length > 0 ? parts.join(" · ") : "Idle"
+  }, [activeCount, bgCount, doneCount])
 
   if (effH < 125) {
     const first = sessions[0]
@@ -2899,13 +2917,32 @@ const AiSessionsWidget = React.memo(function AiSessionsWidget({
           <BotIcon className="size-3.5 shrink-0 text-muted-foreground" />
           {first ? (
             <>
-              <span className="size-1.5 shrink-0 rounded-full bg-thermal-cool animate-pulse" />
+              {first.status === "done" ? (
+                <CheckCircle2Icon className="size-3.5 shrink-0 text-thermal-cool" />
+              ) : (
+                <span
+                  className={cn(
+                    "size-1.5 shrink-0 rounded-full animate-pulse",
+                    first.status === "background" ? "bg-chart-3" : "bg-thermal-cool"
+                  )}
+                />
+              )}
               <Badge variant="secondary" className="shrink-0 text-[10px]">
                 {first.tool}
               </Badge>
               <span title={firstLabel} className="truncate font-medium">
                 {firstLabel}
               </span>
+              {first.status === "background" && (
+                <span className="shrink-0 rounded-full border border-chart-3/40 bg-chart-3/12 px-1.5 py-0.5 font-mono text-[10px] leading-none text-chart-3">
+                  BG task
+                </span>
+              )}
+              {first.status === "done" && (
+                <span className="shrink-0 rounded-full border border-thermal-cool/40 bg-thermal-cool/12 px-1.5 py-0.5 font-mono text-[10px] leading-none text-thermal-cool">
+                  Done
+                </span>
+              )}
               {subCount > 0 && (
                 <span className="shrink-0 rounded-full border border-border/70 bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted-foreground">
                   +{subCount}
@@ -2937,14 +2974,14 @@ const AiSessionsWidget = React.memo(function AiSessionsWidget({
         </CardTitle>
         <CardAction>
           <Badge variant="secondary" className="gap-1.5 font-mono text-[10px] tabular-nums">
-            {activeCount > 0 && (
+            {activeCount > 0 ? (
               <span className="size-1.5 rounded-full bg-thermal-cool animate-pulse" />
-            )}
-            {activeCount > 0
-              ? totalSubagents > 0
-                ? `${activeCount} active · +${totalSubagents}`
-                : `${activeCount} active`
-              : "Idle"}
+            ) : bgCount > 0 ? (
+              <span className="size-1.5 rounded-full bg-chart-3 animate-pulse" />
+            ) : doneCount > 0 ? (
+              <CheckCircle2Icon className="size-3 text-thermal-cool" />
+            ) : null}
+            {headerSummary}
           </Badge>
         </CardAction>
       </CardHeader>
@@ -2959,14 +2996,32 @@ const AiSessionsWidget = React.memo(function AiSessionsWidget({
           sessions.map((s) => {
             const displayTitle = s.title || s.project
             const subs = s.subagents ?? []
+            const isBg = s.status === "background"
+            const isDone = s.status === "done"
             return (
               <div
                 key={s.id}
-                className="flex shrink-0 flex-col gap-1.5 rounded-lg border bg-muted/25 px-2 py-1.5"
+                className={cn(
+                  "flex shrink-0 flex-col gap-1.5 rounded-lg border px-2 py-1.5",
+                  isDone
+                    ? "border-thermal-cool/35 bg-thermal-cool/5"
+                    : isBg
+                      ? "border-chart-3/35 bg-chart-3/5"
+                      : "bg-muted/25"
+                )}
               >
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                    <span className="size-1.5 shrink-0 rounded-full bg-thermal-cool animate-pulse" />
+                    {isDone ? (
+                      <CheckCircle2Icon className="size-3.5 shrink-0 text-thermal-cool" />
+                    ) : (
+                      <span
+                        className={cn(
+                          "size-1.5 shrink-0 rounded-full animate-pulse",
+                          isBg ? "bg-chart-3" : "bg-thermal-cool"
+                        )}
+                      />
+                    )}
                     <span className="shrink-0 rounded-full border border-border/70 bg-secondary/75 px-1.5 py-0.5 text-[10px] font-medium leading-none text-foreground">
                       {s.tool}
                     </span>
@@ -2976,12 +3031,22 @@ const AiSessionsWidget = React.memo(function AiSessionsWidget({
                     >
                       {displayTitle}
                     </span>
+                    {isBg && (
+                      <span className="shrink-0 rounded-full border border-chart-3/40 bg-chart-3/12 px-1.5 py-0.5 font-mono text-[10px] leading-none text-chart-3">
+                        BG task
+                      </span>
+                    )}
+                    {isDone && (
+                      <span className="shrink-0 rounded-full border border-thermal-cool/40 bg-thermal-cool/12 px-1.5 py-0.5 font-mono text-[10px] leading-none text-thermal-cool">
+                        Done
+                      </span>
+                    )}
                   </div>
                   <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] text-muted-foreground">
-                    {showCpu && s.cpuPct != null && s.cpuPct > 0 && (
+                    {!isDone && showCpu && s.cpuPct != null && s.cpuPct > 0 && (
                       <span>{s.cpuPct.toFixed(1)}%</span>
                     )}
-                    {showRam && s.ramMb != null && s.ramMb > 0 && (
+                    {!isDone && showRam && s.ramMb != null && s.ramMb > 0 && (
                       <span>{formatRamMb(Math.round(s.ramMb))}</span>
                     )}
                     <span className="w-8 text-right text-foreground/85">

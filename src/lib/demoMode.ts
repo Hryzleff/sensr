@@ -86,7 +86,7 @@ interface DemoAiSession {
   tool: string
   title: string
   project: string
-  status: "active"
+  status: "active" | "background" | "done"
   updatedAgoSec: number
   cpuPct: number | null
   ramMb: number | null
@@ -772,14 +772,24 @@ export function installDemoMode(): void {
           ],
         },
         {
-          id: "claude-shader-lab",
-          tool: "Claude Code",
+          id: "antigravity-ci-watch",
+          tool: "Antigravity",
+          title: "Release v1.4 CI Watch",
+          project: "Release v1.4 CI Watch",
+          status: "background",
+          updatedAgoSec: 12 + (tickN % 9),
+          cpuPct: 0.4,
+          ramMb: 192,
+        },
+        {
+          id: "opencode-shader",
+          tool: "OpenCode",
           title: "Fix WebGPU shadow cascade bias",
           project: "Fix WebGPU shadow cascade bias",
-          status: "active",
-          updatedAgoSec: 14 + (tickN % 12),
-          cpuPct: round1(2.6 + Math.abs(c) * 1.4),
-          ramMb: 286,
+          status: "done",
+          updatedAgoSec: 48,
+          cpuPct: null,
+          ramMb: null,
         },
       ],
     }
