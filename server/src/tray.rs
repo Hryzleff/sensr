@@ -296,12 +296,38 @@ fn system_schtasks_path() -> Option<PathBuf> {
     if p.is_file() { Some(p) } else { None }
 }
 
+fn strip_verbatim_drive(canon: PathBuf) -> PathBuf {
+    let s = canon.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest)
+            if rest.len() >= 3
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && &rest.as_bytes()[1..3] == b":\\" =>
+        {
+            PathBuf::from(rest)
+        }
+        _ => canon,
+    }
+}
+
+/// Resolve canonical `%ProgramFiles%` via `SHGetKnownFolderPath` (immune to env var spoofing).
+pub fn protected_program_files_root() -> Option<PathBuf> {
+    let dir_str = unsafe {
+        let pw = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None).ok()?;
+        let s = pw.to_string().ok();
+        CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
+        s
+    }?;
+    let canon = std::fs::canonicalize(&dir_str).ok()?;
+    Some(strip_verbatim_drive(canon))
+}
+
 /// Enforce integrity boundary using kernel-resolved Known Folders (cannot be spoofed via env vars)
 /// and return the canonical real path (defeating NTFS directory junctions).
-pub fn protected_program_files_exe(exe: &Path) -> Option<PathBuf> {
-    let canon_exe = std::fs::canonicalize(exe).ok()?;
-    let canon_str = canon_exe.to_string_lossy();
-    let exe_lower = canon_str.to_ascii_lowercase();
+pub fn protected_program_files_path(path: &Path) -> Option<PathBuf> {
+    let canon_target = std::fs::canonicalize(path).ok()?;
+    let canon_str = canon_target.to_string_lossy();
+    let target_lower = canon_str.to_ascii_lowercase();
     for folder_id in [&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86] {
         let dir_str = unsafe {
             let Ok(pw) = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None) else {
@@ -317,25 +343,17 @@ pub fn protected_program_files_exe(exe: &Path) -> Option<PathBuf> {
                 if !prefix.ends_with('\\') {
                     prefix.push('\\');
                 }
-                if exe_lower.starts_with(&prefix) {
-                    // Strip extended-length `\\?\` prefix for standard drive paths (`\\?\C:\...`)
-                    // so Task Scheduler and .NET bundle extraction accept the canonical path.
-                    let clean = match canon_str.strip_prefix(r"\\?\") {
-                        Some(rest)
-                            if rest.len() >= 3
-                                && rest.as_bytes()[0].is_ascii_alphabetic()
-                                && &rest.as_bytes()[1..3] == b":\\" =>
-                        {
-                            PathBuf::from(rest)
-                        }
-                        _ => canon_exe,
-                    };
-                    return Some(clean);
+                if target_lower.starts_with(&prefix) {
+                    return Some(strip_verbatim_drive(canon_target));
                 }
             }
         }
     }
     None
+}
+
+pub fn protected_program_files_exe(exe: &Path) -> Option<PathBuf> {
+    protected_program_files_path(exe)
 }
 
 fn has_reg_autostart() -> bool {

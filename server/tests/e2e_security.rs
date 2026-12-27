@@ -411,5 +411,18 @@ fn e2e_real_binary_security_framing_pairing_and_lan_isolation() {
         );
     }
 
+    // 8. Unknown GET /api/* returns 404 JSON (NEVER 200 SPA index.html)
+    let unknown_api = send_raw_http(
+        "127.0.0.1",
+        port,
+        &format!("GET /api/does-not-exist HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    )
+    .unwrap();
+    assert!(
+        unknown_api.starts_with("HTTP/1.1 404 Not Found")
+            && unknown_api.contains("application/json"),
+        "unknown /api/* fell through to SPA: {unknown_api}"
+    );
+
     assert!(srv.child.try_wait().unwrap().is_none(), "server died during E2E suite!");
 }

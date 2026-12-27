@@ -22,52 +22,50 @@ Rust HTTP/SSE/tray host + embedded React UI · No Electron on your PC (runs in y
 
 ## Quick Start
 
-### One-Line Installers (SHA-256 Verified)
+### One-Line Installers
 
 **Windows (PowerShell):**
 ```powershell
 irm https://raw.githubusercontent.com/Hryzleff/sensr/main/setup.ps1 | iex
 ```
-*(Run as standard user to install to `%LOCALAPPDATA%\Sensr`, or as Administrator to install to `%ProgramFiles%\Sensr` with the TCP `3845` Firewall rule and elevated boot autostart support.)*
+*(Run as standard user to install to `%LOCALAPPDATA%\Sensr`, or as Administrator to install to `%ProgramFiles%\Sensr` with the TCP `3845` Firewall rule and elevated boot autostart support. Inspect [setup.ps1](setup.ps1) / [setup.sh](setup.sh) first or download binaries manually below.)*
 
 **Linux (`x86_64`) &amp; macOS (`arm64`):**
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Hryzleff/sensr/main/setup.sh | sh
 ```
 
-Both installers fetch the latest GitHub Release over TLS, verify the binary against `SHA256SUMS.txt` immediately before atomic replacement, and abort on any mismatch.
+> **Signing &amp; provenance:** Release binaries are currently **unsigned** (no Windows Authenticode certificate, so SmartScreen will warn on first run). The installers check download integrity against `SHA256SUMS.txt` from the same release, and tagged releases include GitHub Actions SLSA build provenance attestations verifiable independently via `gh attestation verify sensr.exe -R Hryzleff/sensr`.
 
 ### Manual Release Downloads
 
-Download from the [latest release](https://github.com/Hryzleff/sensr/releases/latest) and verify with `SHA256SUMS.txt`:
+Download from the [latest release](https://github.com/Hryzleff/sensr/releases/latest):
 
 | Platform | Asset | Size | Notes |
 | --- | --- | --- | --- |
-| Windows (`x64`) | `sensr.exe` / `sensr-windows-x64.exe` | ~15.6 MB | Rust host + embedded React UI + trimmed headless .NET 8 LHM probe &amp; tray icon |
-| Linux (`x64`) *(experimental)* | `sensr-linux-x64.tar.gz` | ~1.3 MB | Native `/sys/class/hwmon` + `/proc`, zero .NET (CI-built &amp; unit-tested) |
+| Windows (`x64`) | `sensr.exe` / `sensr-windows-x64.exe` | ~15.8 MB | Rust host + embedded React UI + trimmed headless .NET 8 LHM probe &amp; tray icon |
+| Linux (`x64`) *(experimental)* | `sensr-linux-x64.tar.gz` | ~1.4 MB | Native `/sys/class/hwmon` + `/proc`, zero .NET (CI-built &amp; unit-tested) |
 | macOS (`arm64`) *(experimental)* | `sensr-macos-arm64.tar.gz` | ~1.3 MB | Apple Silicon `sysctl`/`vm_stat`/`osascript`, zero .NET (CI-built &amp; unit-tested) |
 
 ```sh
-# Verify manually (Linux / macOS)
+# Verify download integrity (Linux / macOS)
 sha256sum -c --ignore-missing SHA256SUMS.txt
-# or on macOS:
-shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+# Verify GitHub Actions SLSA build provenance (requires gh CLI)
+gh attestation verify sensr.exe -R Hryzleff/sensr
 ```
 
 Once running, open `http://127.0.0.1:3845` on the host PC, hover/tap the top-center Dynamic Pill and click the **QR** icon (or right-click the Windows tray icon &rarr; **Show LAN QR Code**) to pair your tablet or phone over Wi-Fi in one scan.
 
 ---
 
-## Security (LAN Pairing, DNS Rebinding &amp; CSRF)
+## Security &amp; Network Model
 
-Sensr binds IPv4 `0.0.0.0:3845` so tablets on your local network can reach it, with authentication enabled by default:
+> **Trusted LAN only (plaintext HTTP):** Sensr binds IPv4 `0.0.0.0:3845` over **plaintext HTTP** (no TLS, because LAN IPs cannot get a publicly trusted certificate without installing a custom root CA on every tablet). Pairing tokens and CSRF/Host checks guard against unpaired LAN devices, browser DNS rebinding, and cross-site requests — **not** active Wi-Fi sniffing on untrusted/public networks. Use Tailscale/WireGuard if you need transport encryption, and do not expose port `3845` on public/guest Wi-Fi.
 
-- **One-time 5-minute QR pairing codes** — opening the QR modal on `localhost` (or clicking **Copy 5m Pair Link** in the Windows tray, excluded from Windows Clipboard History &amp; Cloud Sync) mints a single-use 128-bit CSPRNG code (`POST /api/pair-code`). Scanning `GET /?pair=<code>` burns the code immediately, sets a persistent `HttpOnly; SameSite=Lax` session cookie backed by `<data_dir>/auth.token` (`0600` on Unix), and `302`-redirects to `/`.
-- **Zero credential leak in `/api/health` &amp; instant revocation** — `GET /api/health` never returns tokens or pairing links. Click **Revoke devices** in the QR modal or **Revoke Paired Devices** in the tray (`POST /api/auth/rotate`) at any time to rotate `auth.token` and invalidate all paired devices immediately.
-- **Fail-closed on LAN + isolated connection pools** — unpaired LAN requests to `/api/*` (including SSE `/api/stream`) receive `401 Unauthorized` with immediate `Connection: close`, and `/` returns a minimal pairing page with a `POST /api/pair` manual fallback. Loopback connections have their own isolated slot pool separate from LAN (capped globally and per IP), with strict RFC 9112 framing and per-request deadlines.
-- **DNS rebinding, framing &amp; CSRF protection** — enforces a strict `Host` header allowlist (`localhost`, the PC's own OS hostname &amp; `<hostname>.local`, and local RFC1918/link-local/CGNAT IPv4 literals matching the listening port), blocks cross-site `Sec-Fetch-Site` requests on all `/api/*` routes, requires matching `Origin`/`Referer` + `application/json` (or `X-Sensr-Requested: 1` on `/api/elevate`) on every `POST`, and sends `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, and `X-Content-Type-Options: nosniff`.
-- **Loopback-only admin elevation &amp; Windows integrity boundary** — `POST /api/elevate` rejects non-loopback peers (`403`) and is single-flight guarded (`409`). Elevated `/RL HIGHEST` autostart via Task Scheduler (`System32\schtasks.exe`) is only created when `sensr.exe` is installed inside admin-ACL `%ProgramFiles%`.
-- **Scripts &amp; opt-out** — LAN scripts can pass `Authorization: Bearer <token>` from `auth.token`. To disable LAN auth on a strictly private network, launch with `sensr --no-auth`.
+- **One-time 5-minute QR pairing &amp; fail-closed revocation** — opening the QR modal on `localhost` (or **Copy 5m Pair Link** in the tray, excluded from Windows Clipboard History/Cloud Sync) mints a single-use 128-bit code (`POST /api/pair-code`). Scanning `GET /?pair=<code>` burns the code, sets an `HttpOnly; SameSite=Lax` cookie backed by `<data_dir>/auth.token` (`0600` on Unix), and `302`-redirects to `/`. **Revoke devices** (`POST /api/auth/rotate`) atomically persists a new token (failing closed with `500` on I/O error) and immediately closes active LAN SSE streams.
+- **Browser &amp; LAN isolation** — strict `Host` allowlist (`localhost`, OS hostname / `.local`, local IPv4 literals), `Sec-Fetch-Site` + `Origin`/`Referer` + JSON `Content-Type` CSRF checks, framing headers (`X-Frame-Options: DENY`, `frame-ancestors 'none'`), strict RFC 9112 framing, and isolated `loopback` vs `LAN` connection pools. Unpaired LAN requests get `401` with immediate `Connection: close`.
+- **Windows elevation boundary** — `POST /api/elevate` is loopback-only (`403` from LAN, single-flight `409`). Whenever running elevated, the headless `.NET` probe and its `DOTNET_BUNDLE_EXTRACT_BASE_DIR` always extract under canonical admin-ACL `%ProgramFiles%\Sensr\bin` (never `%APPDATA%` or `%TEMP%`), with a locked `FILE_SHARE_READ`-only byte check on every spawn. Elevated `/RL HIGHEST` autostart (`System32\schtasks.exe`) requires `sensr.exe` itself to be installed under `%ProgramFiles%`.
+- **Scripts &amp; opt-out** — LAN scripts can send `Authorization: Bearer <token>` from `auth.token`, or pass `sensr --no-auth` on a strictly private network.
 
 ---
 
@@ -138,7 +136,7 @@ Sensr binds IPv4 `0.0.0.0:3845` so tablets on your local network can reach it, w
 | `--silent` / `--no-open` | off | Start without opening a browser tab (used by autostart) |
 | `--install-autostart` | — | Register Sensr to start at user login and exit |
 | `--uninstall-autostart` | — | Remove autostart registration and exit |
-| `--version` / `-V` | — | Print version (`sensr 1.5.0`) and exit |
+| `--version` / `-V` | — | Print version (`sensr 1.5.1`) and exit |
 | Windows data dir | `%APPDATA%\Sensr\` | Stores `auth.token`, `panel-layout.json`, `spikes.json`, `obs.json`, `history\YYYY-MM-DD.csv`, extracted probe |
 | Linux data dir | `$XDG_CONFIG_HOME/sensr` | Defaults to `~/.config/sensr/` |
 | macOS data dir | `~/Library/Application Support/Sensr` | Stores `auth.token`, layouts, history CSVs, spikes, and `obs.json` |

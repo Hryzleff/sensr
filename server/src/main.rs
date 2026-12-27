@@ -1141,15 +1141,63 @@ fn load_saved_layout(path: &Path) -> Option<String> {
     }
 }
 
-fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, content)?;
-    if fs::rename(&tmp, path).is_err() {
-        // Windows rename onto existing file can fail if target exists; fall back safely
-        let _ = fs::remove_file(path);
-        fs::rename(&tmp, path)?;
+pub(crate) fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "sensr".to_string());
+    let tmp = path.with_file_name(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(content)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    Ok(())
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        };
+        use windows::core::PCWSTR;
+        let src_w: Vec<u16> = tmp
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let res = unsafe {
+            MoveFileExW(
+                PCWSTR(src_w.as_ptr()),
+                PCWSTR(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp);
+            return Err(std::io::Error::other(format!("MoveFileExW failed: {e}")));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
 }
 
 fn broadcast_layout(state: &AppState, layout_json: &str) {
@@ -1198,7 +1246,7 @@ fn broadcast_obs(state: &AppState, obs: &ObsState) {
     state.cond.notify_all();
 }
 
-fn collect_full_snapshot(state: &AppState) -> Result<Snapshot, String> {
+fn collect_full_snapshot(state: &AppState, full_collect: bool) -> Result<Snapshot, String> {
     let reading = state.probe.lock().unwrap_or_else(|e| e.into_inner()).poll()?;
     let flat: Vec<FlatSensor> = reading
         .sensors
@@ -1218,8 +1266,13 @@ fn collect_full_snapshot(state: &AppState) -> Result<Snapshot, String> {
         .collect();
     let ts = now_unix_ms();
 
-    // Sample processes every 2s to cut CPU & allocation overhead in half
-    let top_procs = {
+    let cpu_tctl = find_cpu_temp(&flat).and_then(|s| s.value);
+    let cpu_pwr = find_cpu_power(&flat).and_then(|s| s.value).map(round1);
+    let cpu_load = find_cpu_load(&flat).and_then(|s| s.value).map(round1);
+
+    // When idle (no connected viewers), skip process/AI/audio/media/OBS polling unless a >=70C spike occurs
+    let need_procs = full_collect || cpu_tctl.map(|t| t >= 70.0).unwrap_or(false);
+    let top_procs = if need_procs {
         let mut pm = state.proc_mon.lock().unwrap_or_else(|e| e.into_inner());
         let stale = pm.1.at.map(|t| t.elapsed().as_secs() >= 2).unwrap_or(true);
         if stale {
@@ -1228,27 +1281,38 @@ fn collect_full_snapshot(state: &AppState) -> Result<Snapshot, String> {
             pm.1.list = list;
         }
         pm.1.list.clone()
+    } else {
+        Vec::new()
     };
 
-    let volumes = state.vol_cache.lock().unwrap_or_else(|e| e.into_inner()).get();
-    let audio = state.audio_hub.snapshot();
-    let media = state.media_hub.snapshot();
-    let foreground_app = get_foreground_app();
-    let rtss = state
-        .rtss
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .sample(foreground_app.as_deref());
-    let obs = state.obs_hub.snapshot();
-    let ai_sessions = state
-        .ai_sessions
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&top_procs);
-
-    let cpu_tctl = find_cpu_temp(&flat).and_then(|s| s.value);
-    let cpu_pwr = find_cpu_power(&flat).and_then(|s| s.value).map(round1);
-    let cpu_load = find_cpu_load(&flat).and_then(|s| s.value).map(round1);
+    let (volumes, audio, media, foreground_app, rtss, obs, ai_sessions) = if full_collect {
+        let volumes = state.vol_cache.lock().unwrap_or_else(|e| e.into_inner()).get();
+        let audio = state.audio_hub.snapshot();
+        let media = state.media_hub.snapshot();
+        let foreground_app = get_foreground_app();
+        let rtss = state
+            .rtss
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sample(foreground_app.as_deref());
+        let obs = state.obs_hub.snapshot();
+        let ai_sessions = state
+            .ai_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&top_procs);
+        (volumes, audio, media, foreground_app, rtss, obs, ai_sessions)
+    } else {
+        (
+            Vec::new(),
+            AudioState::default(),
+            MediaState::default(),
+            None,
+            RtssInfo::default(),
+            ObsState::default(),
+            Vec::new(),
+        )
+    };
 
     let recent_spikes = {
         let mut st = state.spikes.lock().unwrap_or_else(|e| e.into_inner());
@@ -1275,12 +1339,19 @@ fn spawn_poller(state: Arc<AppState>) {
     let _ = thread::Builder::new()
         .name("poller".into())
         .spawn(move || {
-            let mut ticks_since_evict: u32 = 0;
+            let mut last_cache_evict = Instant::now();
             let mut last_history_write = Instant::now() - Duration::from_secs(10);
+            let mut first_tick = true;
             loop {
                 let tick_start = Instant::now();
+                let clients_before = state
+                    .live
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clients;
+                let full_collect = first_tick || clients_before > 0;
                 let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    collect_full_snapshot(&state)
+                    collect_full_snapshot(&state, full_collect)
                 })) {
                     Ok(r) => r,
                     Err(_) => Err("internal sensor collector error".to_string()),
@@ -1293,6 +1364,7 @@ fn spawn_poller(state: Arc<AppState>) {
                     has_clients = guard.clients > 0;
                     match res {
                         Ok(snap) => {
+                            first_tick = false;
                             let pt = ChartPoint {
                                 ts: snap.ts,
                                 cpu_tctl: snap.cpu.tctl,
@@ -1311,14 +1383,36 @@ fn spawn_poller(state: Arc<AppState>) {
                                 history_pt_to_write = Some(pt.clone());
                                 last_history_write = Instant::now();
                             }
-                            if has_clients {
-                                let payload =
-                                    serde_json::json!({ "snapshot": &snap, "point": &pt });
-                                guard.push_event(format!("event: tick\ndata: {payload}\n\n"));
+                            if full_collect {
+                                if has_clients {
+                                    let payload =
+                                        serde_json::json!({ "snapshot": &snap, "point": &pt });
+                                    guard.push_event(format!("event: tick\ndata: {payload}\n\n"));
+                                } else {
+                                    guard.seq += 1;
+                                }
+                                guard.last_snapshot = Some(snap);
                             } else {
+                                // Idle hardware-only tick: update hardware/spike metrics without blanking cached UI state
+                                if let Some(ref mut prev) = guard.last_snapshot {
+                                    prev.ts = snap.ts;
+                                    prev.hardware = snap.hardware;
+                                    prev.cpu = snap.cpu;
+                                    prev.gpu = snap.gpu;
+                                    prev.ram = snap.ram;
+                                    prev.network = snap.network;
+                                    prev.memory = snap.memory;
+                                    prev.drives = snap.drives;
+                                    prev.fans = snap.fans;
+                                    prev.mobo = snap.mobo;
+                                    prev.sensors = snap.sensors;
+                                    prev.spikes = snap.spikes;
+                                    prev.alerts = snap.alerts;
+                                } else {
+                                    guard.last_snapshot = Some(snap);
+                                }
                                 guard.seq += 1;
                             }
-                            guard.last_snapshot = Some(snap);
                             guard.last_error = None;
                         }
                         Err(e) => {
@@ -1339,14 +1433,14 @@ fn spawn_poller(state: Arc<AppState>) {
                     append_history_point(&state.history_dir, &pt);
                 }
 
-                ticks_since_evict += 1;
-                if ticks_since_evict >= 60 {
+                // Evict idle CSV cache strictly on 60s wall clock (not poller tick count)
+                if last_cache_evict.elapsed() >= Duration::from_secs(60) {
                     state
                         .csv_cache
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .evict_if_idle();
-                    ticks_since_evict = 0;
+                    last_cache_evict = Instant::now();
                 }
 
                 // 1s cadence when a viewer is connected; 5s background cadence for history logging
@@ -1468,29 +1562,40 @@ fn generate_hex_128() -> String {
     token
 }
 
-fn persist_auth_token(data_dir: &Path, token: &str) {
-    let _ = fs::create_dir_all(data_dir);
+fn persist_auth_token(data_dir: &Path, token: &str) -> std::io::Result<()> {
+    fs::create_dir_all(data_dir)?;
     let path = data_dir.join("auth.token");
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let tmp = data_dir.join("auth.token.tmp");
-        if let Ok(mut f) = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-        {
-            let _ = f.write_all(token.as_bytes());
-            let _ = f.write_all(b"\n");
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-            let _ = fs::rename(&tmp, &path);
+        static AUTH_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = AUTH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = data_dir.join(format!(".auth.token.{}.{seq}.tmp", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(token.as_bytes())?;
+            f.write_all(b"\n")?;
+            f.sync_all()?;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
     }
     #[cfg(not(unix))]
     {
-        let _ = write_file_atomic(&path, format!("{token}\n").as_bytes());
+        write_file_atomic(&path, format!("{token}\n").as_bytes())
     }
 }
 
@@ -1503,7 +1608,7 @@ fn load_or_create_auth_token(data_dir: &Path) -> String {
         }
     }
     let token = generate_hex_128();
-    persist_auth_token(data_dir, &token);
+    let _ = persist_auth_token(data_dir, &token);
     token
 }
 
@@ -1620,15 +1725,17 @@ impl AuthManager {
         }
     }
 
-    pub fn rotate_session_token(&self) -> Option<String> {
+    pub fn rotate_session_token(&self) -> Result<Option<String>, String> {
         if !self.enabled {
-            return None;
+            return Ok(None);
         }
         let new_tok = generate_hex_128();
-        // Hold inner lock across disk persistence + memory update so concurrent rotations cannot desync disk vs memory
+        // Fail-closed: persist new token to disk BEFORE swapping in-memory state so a write error
+        // never lies about revocation while leaving the old token active on disk after restart.
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            persist_auth_token(&self.data_dir, &new_tok);
+            persist_auth_token(&self.data_dir, &new_tok)
+                .map_err(|e| format!("failed to persist rotated auth token: {e}"))?;
             guard.session_token = new_tok.clone();
             guard.pending_codes.clear();
             self.generation.fetch_add(1, Ordering::AcqRel);
@@ -1636,7 +1743,7 @@ impl AuthManager {
         if let Some(cb) = self.on_rotate.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             cb();
         }
-        Some(new_tok)
+        Ok(Some(new_tok))
     }
 }
 
@@ -2853,32 +2960,63 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         }
                         continue;
                     }
-                    let serialized = {
+                    let save_res: Result<String, String> = {
                         let mut guard = state
                             .panel_layout
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         if val.is_null() {
-                            *guard = None;
-                            let _ = fs::remove_file(&state.layout_path);
-                            "null".to_string()
+                            match fs::remove_file(&state.layout_path) {
+                                Ok(()) => {
+                                    *guard = None;
+                                    Ok("null".to_string())
+                                }
+                                Err(e) if e.kind() == ErrorKind::NotFound => {
+                                    *guard = None;
+                                    Ok("null".to_string())
+                                }
+                                Err(e) => Err(format!("failed to remove layout file: {e}")),
+                            }
                         } else {
                             let s = serde_json::to_string(&val).unwrap_or_else(|_| "[]".to_string());
-                            let _ = write_file_atomic(&state.layout_path, s.as_bytes());
-                            *guard = Some(s.clone());
-                            s
+                            match write_file_atomic(&state.layout_path, s.as_bytes()) {
+                                Ok(()) => {
+                                    *guard = Some(s.clone());
+                                    Ok(s)
+                                }
+                                Err(e) => Err(format!("failed to persist layout: {e}")),
+                            }
                         }
                     };
-                    broadcast_layout(&state, &serialized);
-                    write_response(
-                        &mut stream,
-                        "200 OK",
-                        "application/json; charset=utf-8",
-                        "no-store",
-                        br#"{"ok":true}"#,
-                        keep_alive,
-                        false,
-                    )
+                    match save_res {
+                        Ok(serialized) => {
+                            broadcast_layout(&state, &serialized);
+                            write_response(
+                                &mut stream,
+                                "200 OK",
+                                "application/json; charset=utf-8",
+                                "no-store",
+                                br#"{"ok":true}"#,
+                                keep_alive,
+                                false,
+                            )
+                        }
+                        Err(e) => {
+                            let body = serde_json::to_vec(
+                                &serde_json::json!({ "ok": false, "error": e }),
+                            )
+                            .unwrap_or_default();
+                            write_response(
+                                &mut stream,
+                                "500 Internal Server Error",
+                                "application/json; charset=utf-8",
+                                "no-store",
+                                &body,
+                                keep_alive,
+                                false,
+                            )
+                        }
+                    }
                 }
                 "/api/action" => {
                     let Ok(cmd) = serde_json::from_slice::<ActionCmdBody>(&req_body) else {
@@ -2990,16 +3128,32 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                             false,
                         )
                     } else {
-                        let _ = state.auth.rotate_session_token();
-                        write_response(
-                            &mut stream,
-                            "200 OK",
-                            "application/json; charset=utf-8",
-                            "no-store",
-                            br#"{"ok":true}"#,
-                            keep_alive,
-                            false,
-                        )
+                        match state.auth.rotate_session_token() {
+                            Ok(_) => write_response(
+                                &mut stream,
+                                "200 OK",
+                                "application/json; charset=utf-8",
+                                "no-store",
+                                br#"{"ok":true}"#,
+                                keep_alive,
+                                false,
+                            ),
+                            Err(e) => {
+                                let body = serde_json::to_vec(
+                                    &serde_json::json!({ "ok": false, "error": e }),
+                                )
+                                .unwrap_or_default();
+                                write_response(
+                                    &mut stream,
+                                    "500 Internal Server Error",
+                                    "application/json; charset=utf-8",
+                                    "no-store",
+                                    &body,
+                                    keep_alive,
+                                    false,
+                                )
+                            }
+                        }
                     }
                 }
                 "/api/elevate" => {
@@ -3139,7 +3293,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     head_only,
                 )
             }
-            "/api/current" => match collect_full_snapshot(&state) {
+            "/api/current" => match collect_full_snapshot(&state, true) {
                 Ok(snap) => {
                     {
                         let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
@@ -3211,7 +3365,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     &mut stream,
                     "200 OK",
                     &t.content_type,
-                    "public, max-age=86400, immutable",
+                    "private, max-age=86400, immutable",
                     &t.bytes,
                     keep_alive,
                     head_only,
@@ -3226,6 +3380,15 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     head_only,
                 ),
             },
+            p if p.starts_with("/api/") => write_response(
+                &mut stream,
+                "404 Not Found",
+                "application/json; charset=utf-8",
+                "no-store",
+                br#"{"ok":false,"error":"not found"}"#,
+                keep_alive,
+                head_only,
+            ),
             _ => serve_static(
                 path,
                 state.dist_override.as_deref(),
@@ -3608,11 +3771,28 @@ mod auth_tests {
 
         // Mint another code, then rotate session token -> old token & pending codes revoked
         let (code2, _) = auth.mint_pair_code().expect("mint code2");
-        let tok2 = auth.rotate_session_token().expect("rotate");
+        let tok2 = auth
+            .rotate_session_token()
+            .expect("rotate ok")
+            .expect("rotated token");
         assert_ne!(tok1, tok2);
         assert!(auth.verify_session_token(&tok1).is_none());
         assert!(auth.verify_session_token(&tok2).is_some());
         assert_eq!(auth.redeem_pair_code(&code2), None);
+        assert_eq!(
+            fs::read_to_string(dir.join("auth.token")).unwrap().trim(),
+            tok2
+        );
+
+        // Fail-closed: if auth.token cannot be replaced (e.g. obstructed by a directory),
+        // rotation MUST return Err and leave generation/token unchanged.
+        let gen_before = auth.generation();
+        fs::remove_file(dir.join("auth.token")).unwrap();
+        fs::create_dir(dir.join("auth.token")).unwrap();
+        assert!(auth.rotate_session_token().is_err());
+        assert_eq!(auth.generation(), gen_before);
+        assert!(auth.verify_session_token(&tok2).is_some());
+
         let _ = fs::remove_dir_all(&dir);
     }
 

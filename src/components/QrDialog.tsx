@@ -51,7 +51,7 @@ export function QrDialog({
   const [displayUrl, setDisplayUrl] = React.useState<string>(url)
   const [minting, setMinting] = React.useState(false)
   const [revoking, setRevoking] = React.useState(false)
-  const [revokedNotice, setRevokedNotice] = React.useState(false)
+  const [revokeStatus, setRevokeStatus] = React.useState<"idle" | "ok" | "error">("idle")
 
   const mintPairCode = React.useCallback(async () => {
     if (!isLocalHost || !authEnabled) {
@@ -92,7 +92,7 @@ export function QrDialog({
   React.useEffect(() => {
     if (!open) {
       setPairUrl(null)
-      setRevokedNotice(false)
+      setRevokeStatus("idle")
       return
     }
     if (healthLoaded && isLocalHost && authEnabled) {
@@ -138,6 +138,7 @@ export function QrDialog({
   const handleRevoke = async () => {
     if (!isLocalHost || revoking) return
     setRevoking(true)
+    setRevokeStatus("idle")
     try {
       const res = await fetch("/api/auth/rotate", {
         method: "POST",
@@ -148,10 +149,16 @@ export function QrDialog({
         body: "{}",
       })
       if (res.ok) {
-        setRevokedNotice(true)
+        setRevokeStatus("ok")
         await mintPairCode()
-        window.setTimeout(() => setRevokedNotice(false), 3000)
+        window.setTimeout(() => setRevokeStatus("idle"), 3000)
+      } else {
+        setRevokeStatus("error")
+        window.setTimeout(() => setRevokeStatus("idle"), 4000)
       }
+    } catch {
+      setRevokeStatus("error")
+      window.setTimeout(() => setRevokeStatus("idle"), 4000)
     } finally {
       setRevoking(false)
     }
@@ -228,12 +235,20 @@ export function QrDialog({
               <Button
                 variant="ghost"
                 size="xs"
-                className="text-muted-foreground hover:text-destructive"
+                className={
+                  revokeStatus === "error"
+                    ? "text-destructive hover:text-destructive"
+                    : "text-muted-foreground hover:text-destructive"
+                }
                 disabled={revoking}
                 onClick={() => void handleRevoke()}
               >
                 <ShieldOffIcon data-icon="inline-start" />
-                {revokedNotice ? "Devices revoked" : "Revoke devices"}
+                {revokeStatus === "ok"
+                  ? "Devices revoked"
+                  : revokeStatus === "error"
+                    ? "Revoke failed"
+                    : "Revoke devices"}
               </Button>
             </div>
           )}

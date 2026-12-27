@@ -1392,12 +1392,50 @@ pub struct InstanceGuard {
     _file: File,
 }
 
+fn private_lock_dir() -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    if let Ok(custom) = env::var("SENSR_DATA_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let dir = PathBuf::from(trimmed);
+            fs::create_dir_all(&dir).ok()?;
+            return Some(dir);
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            let dir = PathBuf::from(trimmed)
+                .join("Library")
+                .join("Application Support")
+                .join("Sensr");
+            fs::create_dir_all(&dir).ok()?;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            return Some(dir);
+        }
+    }
+    // Minimal env fallback (no HOME): create/verify a private 0700 per-UID subdir (never chmod CWD)
+    let uid = unsafe { libc::getuid() };
+    let fallback = env::temp_dir().join(format!("sensr-lock-{uid}"));
+    let _ = fs::DirBuilder::new().mode(0o700).create(&fallback);
+    let md = fs::symlink_metadata(&fallback).ok()?;
+    if md.is_dir() && !md.file_type().is_symlink() && md.uid() == uid && (md.permissions().mode() & 0o077) == 0 {
+        Some(fallback)
+    } else {
+        None
+    }
+}
+
 pub fn ensure_single_instance(port: u16, _elevating: bool) -> Option<InstanceGuard> {
-    let lock_path = env::temp_dir().join(format!("sensr-{port}.lock"));
+    use std::os::unix::fs::OpenOptionsExt;
+    let lock_path = private_lock_dir()?.join(format!("sensr-{port}.lock"));
     let mut file = OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&lock_path)
         .ok()?;
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };

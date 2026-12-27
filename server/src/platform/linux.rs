@@ -2242,20 +2242,56 @@ pub struct InstanceGuard {
     _file: File,
 }
 
-pub fn ensure_single_instance(port: u16, _elevating: bool) -> Option<InstanceGuard> {
-    let lock_path = match env::var("XDG_RUNTIME_DIR") {
-        Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir.trim()).join(format!("sensr-{port}.lock")),
-        _ => {
-            let uid = unsafe { libc::getuid() };
-            env::temp_dir().join(format!("sensr-{uid}-{port}.lock"))
+fn private_lock_dir() -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    if let Ok(custom) = env::var("SENSR_DATA_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let dir = PathBuf::from(trimmed);
+            fs::create_dir_all(&dir).ok()?;
+            return Some(dir);
         }
-    };
+    }
+    let uid = unsafe { libc::getuid() };
+    if let Ok(rt) = env::var("XDG_RUNTIME_DIR") {
+        let trimmed = rt.trim();
+        if !trimmed.is_empty() {
+            let dir = PathBuf::from(trimmed);
+            if let Ok(md) = fs::symlink_metadata(&dir) {
+                if md.is_dir() && md.uid() == uid && (md.permissions().mode() & 0o077) == 0 {
+                    return Some(dir);
+                }
+            }
+        }
+    }
+    if let Some(cfg) = xdg_config_home() {
+        let dir = cfg.join("sensr");
+        fs::create_dir_all(&dir).ok()?;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        return Some(dir);
+    }
+    // Minimal env fallback (no HOME/XDG): create/verify a private 0700 per-UID subdir (never chmod CWD)
+    let fallback = env::temp_dir().join(format!("sensr-lock-{uid}"));
+    let _ = fs::DirBuilder::new().mode(0o700).create(&fallback);
+    let md = fs::symlink_metadata(&fallback).ok()?;
+    if md.is_dir() && !md.file_type().is_symlink() && md.uid() == uid && (md.permissions().mode() & 0o077) == 0 {
+        Some(fallback)
+    } else {
+        None
+    }
+}
+
+pub fn ensure_single_instance(port: u16, _elevating: bool) -> Option<InstanceGuard> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let lock_path = private_lock_dir()?.join(format!("sensr-{port}.lock"));
 
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&lock_path)
         .ok()?;
 
