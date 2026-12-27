@@ -1,6 +1,6 @@
 [package]
 name = "sensr"
-version = "1.4.5"
+version = "1.4.6"
 edition = "2024"
 description = "Standalone cross-platform hardware monitor & desk companion for PC and tablets over local Wi-Fi"
 
@@ -52,5 +52,4 @@ winresource = "0.1"
 opt-level = "z"
 lto = true
 codegen-units = 1
-panic = "abort"
 strip = true

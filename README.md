@@ -64,7 +64,7 @@ Sensr binds `0.0.0.0:3845` so tablets on your local network can reach it, with a
 - **128-bit QR pairing token** — generated from the OS CSPRNG on first launch and stored in `<data_dir>/auth.token` (`0600` on Unix).
 - **One-scan pairing (no PIN)** — scanning the host QR code (or opening **Copy LAN Pair Link**) visits `GET /?token=<secret>`, sets a persistent `HttpOnly; SameSite=Lax` cookie, and `302`-redirects to `/` so the token is stripped from browser history.
 - **Fail-closed on LAN** — unpaired non-loopback requests to `/api/*` (including SSE `/api/stream`) return `401 Unauthorized`, and `/` returns a minimal pairing page without exposing telemetry, processes, or UI state.
-- **CSRF protection on all `POST` routes** — enforced on both localhost and LAN: verifies `Origin`/`Referer` matches `Host` and rejects cross-site `Sec-Fetch-Site` headers (`403 Forbidden`), blocking drive-by browser requests to `/api/action`, `/api/control/*`, or `/api/layout`.
+- **DNS rebinding &amp; CSRF protection** — enforces a strict `Host` header allowlist (`localhost`, `127.0.0.1`, `[::1]`, and local RFC1918/link-local IPs matching the listening port), blocks cross-site `Sec-Fetch-Site` requests on all `/api/*` routes, and verifies `Origin`/`Referer` against `Host` on every `POST` (`403 Forbidden`).
 - **Loopback-only elevation** — `POST /api/elevate` rejects any non-loopback peer with `403 Forbidden` and is hidden in LAN clients.
 - **Scripts &amp; opt-out** — scripts on LAN can pass `Authorization: Bearer <token>`. To disable LAN authentication on a strictly trusted network, launch with `sensr --no-auth`.
 
@@ -72,7 +72,7 @@ Sensr binds `0.0.0.0:3845` so tablets on your local network can reach it, with a
 
 ## Features
 
-- **Lightweight host footprint** — pure std Rust HTTP/1.1 + SSE server with embedded React UI and zero Electron process on your PC. Uses `~25 MB` total RAM on Windows (mostly the trimmed headless `.NET 8` LibreHardwareMonitor worker; still a fraction of full GUI suites) and a few MB on Linux/macOS where no `.NET` worker is used.
+- **Lightweight host footprint** — pure std Rust HTTP/1.1 + SSE server with embedded React UI and zero Electron process on your PC. Uses `~25 MB` resident working set on Windows (mostly the trimmed headless `.NET 8` LibreHardwareMonitor worker; still a fraction of full GUI suites) and a few MB on Linux/macOS where no `.NET` worker is used.
 - **16 pixel-adaptive widgets on a 12&times;6 grid** — long-press any tile for iOS-style edit mode, drag to swap, corner-resize from `1&times;1` micro-tiles up to full-screen panels:
 
 | Widget | Highlights |
@@ -137,7 +137,7 @@ Sensr binds `0.0.0.0:3845` so tablets on your local network can reach it, with a
 | `--silent` / `--no-open` | off | Start without opening a browser tab (used by autostart) |
 | `--install-autostart` | — | Register Sensr to start at user login and exit |
 | `--uninstall-autostart` | — | Remove autostart registration and exit |
-| `--version` | — | Print version (`sensr 1.4.5`) and exit |
+| `--version` | — | Print version (`sensr 1.4.6`) and exit |
 | Windows data dir | `%APPDATA%\Sensr\` | Stores `auth.token`, `panel-layout.json`, `spikes.json`, `obs.json`, `history\YYYY-MM-DD.csv`, extracted probe |
 | Linux data dir | `$XDG_CONFIG_HOME/sensr` | Defaults to `~/.config/sensr/` |
 | macOS data dir | `~/Library/Application Support/Sensr` | Stores `auth.token`, layouts, history CSVs, spikes, and `obs.json` |

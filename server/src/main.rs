@@ -32,8 +32,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -41,6 +42,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 const HOST: &str = "0.0.0.0";
 const DEFAULT_PORT: u16 = 3845;
 const MAX_LIVE_POINTS: usize = 300;
+const MAX_CONCURRENT_CONNS: usize = 64;
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
@@ -981,7 +983,7 @@ fn downsample(rows: Vec<ChartPoint>, max_points: usize) -> Vec<ChartPoint> {
 
 fn parse_filename_date_end_ms(name: &str) -> Option<i64> {
     let stem = name.strip_suffix(".csv")?;
-    if stem.len() != 10 {
+    if stem.len() != 10 || !stem.is_ascii() {
         return None;
     }
     let year: u16 = stem[0..4].parse().ok()?;
@@ -1495,7 +1497,12 @@ fn extract_cookie<'a>(headers: &'a HashMap<String, String>, name: &str) -> Optio
 
 fn extract_bearer(headers: &HashMap<String, String>) -> Option<&str> {
     let raw = headers.get("authorization")?.trim();
-    if raw.len() > 7 && raw[..7].eq_ignore_ascii_case("bearer ") {
+    if raw
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+    {
+        // First 7 bytes are ASCII ("bearer "), so byte index 7 is always a valid UTF-8 boundary.
         let tok = raw[7..].trim();
         if !tok.is_empty() {
             return Some(tok);
@@ -1520,9 +1527,16 @@ fn is_token_authorized(headers: &HashMap<String, String>, expected: &str) -> boo
 }
 
 fn url_authority(url: &str) -> Option<&str> {
-    let rest = if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+    let bytes = url.as_bytes();
+    let rest = if bytes
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
         &url[7..]
-    } else if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+    } else if bytes
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
         &url[8..]
     } else {
         return None;
@@ -1535,12 +1549,88 @@ fn url_authority(url: &str) -> Option<&str> {
     }
 }
 
-fn is_same_origin_post(headers: &HashMap<String, String>) -> bool {
+fn is_local_or_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (oct[0] == 100 && (oct[1] & 0xC0) == 64) // CGNAT / Tailscale
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            v6.is_loopback()
+                || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link local
+        }
+    }
+}
+
+fn is_allowed_host(host_header: &str, expected_port: u16) -> bool {
+    let raw = host_header.trim();
+    if raw.is_empty() || !raw.is_ascii() {
+        return false;
+    }
+
+    let (host_part, port_part) = if let Some(rest) = raw.strip_prefix('[') {
+        let Some((ip6, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if tail.is_empty() {
+            (ip6, None)
+        } else if let Some(p) = tail.strip_prefix(':') {
+            (ip6, Some(p))
+        } else {
+            return false;
+        }
+    } else if let Some((h, p)) = raw.split_once(':') {
+        if p.contains(':') {
+            return false;
+        }
+        (h, Some(p))
+    } else {
+        (raw, None)
+    };
+
+    match port_part {
+        Some(p) => {
+            let Ok(parsed_port) = p.parse::<u16>() else {
+                return false;
+            };
+            if parsed_port != expected_port {
+                return false;
+            }
+        }
+        None => {
+            if expected_port != 80 {
+                return false;
+            }
+        }
+    }
+
+    if host_part.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host_part
+        .parse::<IpAddr>()
+        .map(is_local_or_lan_ip)
+        .unwrap_or(false)
+}
+
+fn is_cross_site_fetch(headers: &HashMap<String, String>) -> bool {
     if let Some(sfs) = headers.get("sec-fetch-site") {
         let v = sfs.trim().to_ascii_lowercase();
         if v != "same-origin" && v != "none" {
-            return false;
+            return true;
         }
+    }
+    false
+}
+
+fn is_same_origin_post(headers: &HashMap<String, String>) -> bool {
+    if is_cross_site_fetch(headers) {
+        return false;
     }
     if let Some(origin) = headers.get("origin") {
         let Some(host) = headers.get("host").map(|h| h.trim()).filter(|h| !h.is_empty()) else {
@@ -1564,6 +1654,102 @@ fn is_same_origin_post(headers: &HashMap<String, String>) -> bool {
         }
     }
     true
+}
+
+enum GateOutcome {
+    Allow,
+    PairRedirect(String),
+    Reject {
+        status: &'static str,
+        content_type: &'static str,
+        extra_headers: &'static str,
+        body: &'static [u8],
+    },
+}
+
+fn evaluate_request_gate(
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: &HashMap<String, String>,
+    is_loopback: bool,
+    expected_port: u16,
+    auth_token: Option<&str>,
+) -> GateOutcome {
+    // 1. Strict Host allowlist blocks DNS rebinding (e.g. evil.com -> 127.0.0.1) before any trust decision
+    match headers.get("host") {
+        None => {
+            return GateOutcome::Reject {
+                status: "400 Bad Request",
+                content_type: "application/json; charset=utf-8",
+                extra_headers: "",
+                body: br#"{"ok":false,"error":"missing host header"}"#,
+            };
+        }
+        Some(host) if !is_allowed_host(host, expected_port) => {
+            return GateOutcome::Reject {
+                status: "403 Forbidden",
+                content_type: "application/json; charset=utf-8",
+                extra_headers: "",
+                body: br#"{"ok":false,"error":"disallowed host header"}"#,
+            };
+        }
+        Some(_) => {}
+    }
+
+    // 2. Zero-friction QR pairing: GET /?token=<secret> sets HttpOnly SameSite=Lax cookie and redirects to /
+    if (method == "GET" || method == "HEAD") && path == "/" {
+        if let (Some(expected), Some(provided)) = (auth_token, query_param(query, "token")) {
+            if ct_eq(provided.as_bytes(), expected.as_bytes()) {
+                return GateOutcome::PairRedirect(expected.to_string());
+            }
+        }
+    }
+
+    // 3. Auth gate for non-loopback peers
+    let authorized = match auth_token {
+        None => true,
+        Some(tok) => is_loopback || is_token_authorized(headers, tok),
+    };
+    if !authorized {
+        return if path.starts_with("/api/") {
+            GateOutcome::Reject {
+                status: "401 Unauthorized",
+                content_type: "application/json; charset=utf-8",
+                extra_headers: "WWW-Authenticate: Bearer realm=\"Sensr\"\r\n",
+                body: br#"{"ok":false,"error":"unauthorized: scan QR code on host to pair"}"#,
+            }
+        } else {
+            GateOutcome::Reject {
+                status: "401 Unauthorized",
+                content_type: "text/html; charset=utf-8",
+                extra_headers: "",
+                body: PAIRING_REQUIRED_HTML.as_bytes(),
+            }
+        };
+    }
+
+    // 4. Block cross-site browser requests to all /api/* routes (including GET /api/health & SSE)
+    if path.starts_with("/api/") && is_cross_site_fetch(headers) {
+        return GateOutcome::Reject {
+            status: "403 Forbidden",
+            content_type: "application/json; charset=utf-8",
+            extra_headers: "",
+            body: br#"{"ok":false,"error":"cross-site request blocked"}"#,
+        };
+    }
+
+    // 5. POST CSRF origin/referer verification
+    if method == "POST" && !is_same_origin_post(headers) {
+        return GateOutcome::Reject {
+            status: "403 Forbidden",
+            content_type: "application/json; charset=utf-8",
+            extra_headers: "",
+            body: br#"{"ok":false,"error":"cross-origin request blocked"}"#,
+        };
+    }
+
+    GateOutcome::Allow
 }
 
 fn write_response_with_headers(
@@ -1725,32 +1911,31 @@ fn handle_sse(mut stream: TcpStream, state: Arc<AppState>) {
         return;
     }
 
-    let mut seen_seq;
     let init_layout = state
         .panel_layout
         .lock()
         .unwrap()
         .clone()
         .unwrap_or_else(|| "null".to_string());
-    {
+    // Build initial SSE frames under lock, then drop lock BEFORE blocking network write
+    let (mut seen_seq, init_bytes) = {
         let mut guard = state.live.lock().unwrap();
         guard.clients += 1;
-        seen_seq = guard.seq;
+        let seq = guard.seq;
+        let mut out = String::new();
         if let Some(ref snap) = guard.last_snapshot {
             let buf: Vec<&ChartPoint> = guard.buffer.iter().collect();
             let payload = serde_json::json!({ "snapshot": snap, "buffer": buf });
-            let frame = format!("event: init\ndata: {payload}\n\n");
-            if stream.write_all(frame.as_bytes()).is_err() {
-                guard.clients = guard.clients.saturating_sub(1);
-                return;
-            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("event: init\ndata: {payload}\n\n"));
         }
-        let layout_frame = format!("event: layout\ndata: {init_layout}\n\n");
-        if stream.write_all(layout_frame.as_bytes()).is_err() {
-            guard.clients = guard.clients.saturating_sub(1);
-            return;
-        }
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("event: layout\ndata: {init_layout}\n\n"));
         state.cond.notify_all();
+        (seq, out)
+    };
+    if stream.write_all(init_bytes.as_bytes()).is_err() {
+        let mut guard = state.live.lock().unwrap();
+        guard.clients = guard.clients.saturating_sub(1);
+        return;
     }
 
     loop {
@@ -1866,9 +2051,10 @@ fn read_http_request(stream: &mut TcpStream, carry: &mut Vec<u8>) -> Option<Pars
 
 fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let is_loopback = is_loopback_peer(&stream);
+    let mut upgraded_timeout = false;
 
     let mut carry = Vec::new();
     for _ in 0..512 {
@@ -1884,83 +2070,64 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         let head_only = req.method == "HEAD";
         let (path, query) = req.target.split_once('?').unwrap_or((&req.target, ""));
 
-        // Zero-friction QR pairing: GET /?token=<secret> sets HttpOnly SameSite=Lax cookie and strips token via 302
-        if (req.method == "GET" || head_only) && path == "/" {
-            if let (Some(expected), Some(provided)) =
-                (state.auth_token.as_deref(), query_param(query, "token"))
-            {
-                if ct_eq(provided.as_bytes(), expected.as_bytes()) {
-                    let extra = format!(
-                        "Location: /\r\nSet-Cookie: sensr_auth={expected}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000\r\n"
-                    );
-                    let ok = write_response_with_headers(
-                        &mut stream,
-                        "302 Found",
-                        "text/plain; charset=utf-8",
-                        "no-store",
-                        &extra,
-                        b"",
-                        keep_alive,
-                        head_only,
-                    );
-                    if !ok || !keep_alive {
-                        return;
-                    }
-                    continue;
-                }
-            }
-        }
-
-        let authorized = match state.auth_token.as_deref() {
-            None => true,
-            Some(tok) => is_loopback || is_token_authorized(&req.headers, tok),
-        };
-
-        if !authorized {
-            let ok = if path.starts_with("/api/") {
-                write_response_with_headers(
+        match evaluate_request_gate(
+            &req.method,
+            path,
+            query,
+            &req.headers,
+            is_loopback,
+            state.port,
+            state.auth_token.as_deref(),
+        ) {
+            GateOutcome::PairRedirect(expected) => {
+                let extra = format!(
+                    "Location: /\r\nSet-Cookie: sensr_auth={expected}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000\r\n"
+                );
+                let ok = write_response_with_headers(
                     &mut stream,
-                    "401 Unauthorized",
-                    "application/json; charset=utf-8",
+                    "302 Found",
+                    "text/plain; charset=utf-8",
                     "no-store",
-                    "WWW-Authenticate: Bearer realm=\"Sensr\"\r\n",
-                    br#"{"ok":false,"error":"unauthorized: scan QR code on host to pair"}"#,
+                    &extra,
+                    b"",
                     keep_alive,
                     head_only,
-                )
-            } else {
-                write_response(
-                    &mut stream,
-                    "401 Unauthorized",
-                    "text/html; charset=utf-8",
-                    "no-store",
-                    PAIRING_REQUIRED_HTML.as_bytes(),
-                    keep_alive,
-                    head_only,
-                )
-            };
-            if !ok || !keep_alive {
-                return;
-            }
-            continue;
-        }
-
-        if req.method == "POST" {
-            if !is_same_origin_post(&req.headers) {
-                let ok = write_response(
-                    &mut stream,
-                    "403 Forbidden",
-                    "application/json; charset=utf-8",
-                    "no-store",
-                    br#"{"ok":false,"error":"cross-origin request blocked"}"#,
-                    keep_alive,
-                    false,
                 );
                 if !ok || !keep_alive {
                     return;
                 }
                 continue;
             }
+            GateOutcome::Reject {
+                status,
+                content_type,
+                extra_headers,
+                body,
+            } => {
+                let ok = write_response_with_headers(
+                    &mut stream,
+                    status,
+                    content_type,
+                    "no-store",
+                    extra_headers,
+                    body,
+                    keep_alive,
+                    head_only,
+                );
+                if !ok || !keep_alive {
+                    return;
+                }
+                continue;
+            }
+            GateOutcome::Allow => {
+                if !upgraded_timeout {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                    upgraded_timeout = true;
+                }
+            }
+        }
+
+        if req.method == "POST" {
             let ok = match path {
                 "/api/control/media" => {
                     let Ok(cmd) = serde_json::from_slice::<MediaCmdBody>(&req.body) else {
@@ -2546,17 +2713,48 @@ fn main() {
             trim_working_set();
         });
 
-    // HTTP accept loop in background thread so main thread runs the Windows tray message loop
+    // HTTP accept loop in background thread with bounded concurrent client threads
+    struct ConnGuard(Arc<AtomicUsize>);
+    impl Drop for ConnGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let active_conns = Arc::new(AtomicUsize::new(0));
     let http_state = Arc::clone(&state);
     let _ = thread::Builder::new()
         .name("http-server".into())
         .stack_size(128 * 1024)
         .spawn(move || {
             for incoming in listener.incoming().flatten() {
+                let mut acquired = false;
+                let mut cur = active_conns.load(Ordering::Acquire);
+                while cur < MAX_CONCURRENT_CONNS {
+                    match active_conns.compare_exchange_weak(
+                        cur,
+                        cur + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            acquired = true;
+                            break;
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+                if !acquired {
+                    drop(incoming);
+                    continue;
+                }
+                let guard = ConnGuard(Arc::clone(&active_conns));
                 let st = Arc::clone(&http_state);
                 let _ = thread::Builder::new()
                     .stack_size(128 * 1024)
-                    .spawn(move || handle_client(incoming, st));
+                    .spawn(move || {
+                        let _guard = guard;
+                        handle_client(incoming, st);
+                    });
             }
         });
 
@@ -2575,7 +2773,7 @@ mod auth_tests {
     }
 
     #[test]
-    fn extracts_cookie_and_bearer() {
+    fn extracts_cookie_and_bearer_without_utf8_panic() {
         let mut h = HashMap::new();
         h.insert("cookie".into(), "foo=bar; sensr_auth=deadbeef1234; baz=1".into());
         assert_eq!(extract_cookie(&h, "sensr_auth"), Some("deadbeef1234"));
@@ -2587,40 +2785,169 @@ mod auth_tests {
         assert_eq!(extract_bearer(&hb), Some("cafebabe99"));
         assert!(is_token_authorized(&hb, "cafebabe99"));
         assert!(!is_token_authorized(&hb, "other"));
+
+        // Non-ASCII UTF-8 boundary regression: byte 7 lands mid-codepoint in "aaaaaaé"
+        for hostile in ["aaaaaaé", "éééééééé", "Bearer\u{00e9}tok", "🔒🔒🔒🔒"] {
+            let mut bad = HashMap::new();
+            bad.insert("authorization".into(), hostile.into());
+            assert_eq!(extract_bearer(&bad), None);
+            assert!(!is_token_authorized(&bad, "deadbeef1234"));
+            assert_eq!(url_authority(hostile), None);
+        }
+        assert_eq!(url_authority("http://127.0.0.1:3845/path"), Some("127.0.0.1:3845"));
+        assert_eq!(url_authority("HTTPS://localhost:3845"), Some("localhost:3845"));
+    }
+
+    #[test]
+    fn host_allowlist_blocks_dns_rebinding() {
+        // Allowed local & LAN hosts
+        assert!(is_allowed_host("127.0.0.1:3845", 3845));
+        assert!(is_allowed_host("localhost:3845", 3845));
+        assert!(is_allowed_host("LOCALHOST:3845", 3845));
+        assert!(is_allowed_host("[::1]:3845", 3845));
+        assert!(is_allowed_host("192.168.1.71:3845", 3845));
+        assert!(is_allowed_host("10.0.0.5:3845", 3845));
+        assert!(is_allowed_host("100.64.1.2:3845", 3845));
+        assert!(is_allowed_host("localhost", 80));
+
+        // Blocked DNS rebinding domains, public IPs, wrong ports, malformed
+        assert!(!is_allowed_host("evil.com:3845", 3845));
+        assert!(!is_allowed_host("127.0.0.1.evil.com:3845", 3845));
+        assert!(!is_allowed_host("1.2.3.4:3845", 3845));
+        assert!(!is_allowed_host("127.0.0.1:9999", 3845));
+        assert!(!is_allowed_host("127.0.0.1", 3845));
+        assert!(!is_allowed_host("", 3845));
+        assert!(!is_allowed_host("evilé.com:3845", 3845));
     }
 
     #[test]
     fn csrf_guard_blocks_cross_origin_and_allows_same_origin() {
-        // Same-origin browser POST
         let mut same = HashMap::new();
         same.insert("host".into(), "192.168.1.42:3845".into());
         same.insert("origin".into(), "http://192.168.1.42:3845".into());
         same.insert("sec-fetch-site".into(), "same-origin".into());
         assert!(is_same_origin_post(&same));
 
-        // Cross-origin evil website hitting localhost
         let mut evil = HashMap::new();
         evil.insert("host".into(), "127.0.0.1:3845".into());
         evil.insert("origin".into(), "https://evil.example".into());
         evil.insert("sec-fetch-site".into(), "cross-site".into());
         assert!(!is_same_origin_post(&evil));
 
-        // Origin: null (sandboxed iframe)
         let mut null_orig = HashMap::new();
         null_orig.insert("host".into(), "127.0.0.1:3845".into());
         null_orig.insert("origin".into(), "null".into());
         assert!(!is_same_origin_post(&null_orig));
 
-        // Sec-Fetch-Site: cross-site without Origin
         let mut sfs_cross = HashMap::new();
         sfs_cross.insert("host".into(), "127.0.0.1:3845".into());
         sfs_cross.insert("sec-fetch-site".into(), "cross-site".into());
         assert!(!is_same_origin_post(&sfs_cross));
 
-        // CLI / curl POST with no browser Origin/Referer/Sec-Fetch-Site headers
         let mut cli = HashMap::new();
         cli.insert("host".into(), "127.0.0.1:3845".into());
         assert!(is_same_origin_post(&cli));
+    }
+
+    #[test]
+    fn tcp_integration_hostile_requests_do_not_panic_or_bypass() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        let token = "0123456789abcdef0123456789abcdef";
+
+        let server = thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut carry = Vec::new();
+                let req = read_http_request(&mut stream, &mut carry).expect("parse req");
+                let (path, query) = req.target.split_once('?').unwrap_or((&req.target, ""));
+                // Simulate non-loopback on test 1 (hostile UTF-8 bearer), loopback on tests 2-4
+                let is_loopback = !req.headers.contains_key("x-sim-lan");
+                match evaluate_request_gate(
+                    &req.method,
+                    path,
+                    query,
+                    &req.headers,
+                    is_loopback,
+                    port,
+                    Some(token),
+                ) {
+                    GateOutcome::Reject {
+                        status,
+                        content_type,
+                        extra_headers,
+                        body,
+                    } => {
+                        let _ = write_response_with_headers(
+                            &mut stream,
+                            status,
+                            content_type,
+                            "no-store",
+                            extra_headers,
+                            body,
+                            false,
+                            false,
+                        );
+                    }
+                    GateOutcome::Allow => {
+                        let _ = write_response(
+                            &mut stream,
+                            "200 OK",
+                            "application/json; charset=utf-8",
+                            "no-store",
+                            br#"{"ok":true}"#,
+                            false,
+                            false,
+                        );
+                    }
+                    GateOutcome::PairRedirect(_) => {
+                        let _ = write_response(
+                            &mut stream,
+                            "302 Found",
+                            "text/plain",
+                            "no-store",
+                            b"",
+                            false,
+                            false,
+                        );
+                    }
+                }
+            }
+        });
+
+        let send_raw = |raw: &str| -> String {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            s.write_all(raw.as_bytes()).expect("write");
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).expect("read");
+            resp
+        };
+
+        // 1. Unauthenticated LAN UTF-8 mid-char Authorization header -> must NOT panic, returns 401
+        let r1 = send_raw(&format!(
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Sim-Lan: 1\r\nAuthorization: aaaaaaé\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(r1.starts_with("HTTP/1.1 401 Unauthorized"), "r1={r1}");
+
+        // 2. DNS rebinding attack from loopback with evil.com Host & matching Origin -> 403
+        let r2 = send_raw(&format!(
+            "POST /api/action HTTP/1.1\r\nHost: evil.com:{port}\r\nOrigin: http://evil.com:{port}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ));
+        assert!(r2.starts_with("HTTP/1.1 403 Forbidden"), "r2={r2}");
+
+        // 3. Hostile non-ASCII UTF-8 Origin on loopback POST -> must NOT panic, returns 403
+        let r3 = send_raw(&format!(
+            "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: éééééééé\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ));
+        assert!(r3.starts_with("HTTP/1.1 403 Forbidden"), "r3={r3}");
+
+        // 4. Cross-site GET /api/health from loopback browser -> 403
+        let r4 = send_raw(&format!(
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(r4.starts_with("HTTP/1.1 403 Forbidden"), "r4={r4}");
+
+        server.join().expect("server thread finished cleanly without panic");
     }
 
     #[test]
