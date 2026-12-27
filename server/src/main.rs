@@ -1073,6 +1073,7 @@ struct LiveState {
     clients: usize,
     seq: u64,
     last_snapshot: Option<Snapshot>,
+    last_full_at: Option<Instant>,
     last_error: Option<String>,
     buffer: VecDeque<ChartPoint>,
     events: VecDeque<(u64, Arc<String>)>,
@@ -1118,15 +1119,108 @@ struct AppState {
     obs_hub: ObsHub,
 }
 
+fn widget_min_spans(id: &str) -> Option<(i64, i64)> {
+    match id {
+        "cpu" | "gpu" | "fps" | "clock" | "ram" | "network" | "fans" => Some((1, 1)),
+        "system" | "chart" | "procs" | "deck" | "mixer" | "actions" | "ai" | "disks" | "spikes" => {
+            Some((2, 1))
+        }
+        _ => None,
+    }
+}
+
+fn json_exact_i64(val: &serde_json::Value) -> Option<i64> {
+    val.as_i64()
+}
+
+fn is_valid_layout_items(items: &[serde_json::Value]) -> bool {
+    if items.len() > 16 {
+        return false;
+    }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(items.len());
+    let mut rects: Vec<(i64, i64, i64, i64)> = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            return false;
+        };
+        let Some(id) = obj.get("id").and_then(|v| v.as_str()) else {
+            return false;
+        };
+        let Some((min_col, min_row)) = widget_min_spans(id) else {
+            return false;
+        };
+        if !seen.insert(id) {
+            return false;
+        }
+        let Some(col) = obj.get("col").and_then(json_exact_i64) else {
+            return false;
+        };
+        let Some(row) = obj.get("row").and_then(json_exact_i64) else {
+            return false;
+        };
+        let Some(col_span) = obj.get("colSpan").and_then(json_exact_i64) else {
+            return false;
+        };
+        let Some(row_span) = obj.get("rowSpan").and_then(json_exact_i64) else {
+            return false;
+        };
+        if col < 1
+            || row < 1
+            || col_span < min_col
+            || row_span < min_row
+            || col.checked_add(col_span).map(|e| e - 1 > 12).unwrap_or(true)
+            || row.checked_add(row_span).map(|e| e - 1 > 6).unwrap_or(true)
+        {
+            return false;
+        }
+        for &(oc, or_, ocs, ors) in &rects {
+            if col < oc + ocs && col + col_span > oc && row < or_ + ors && row + row_span > or_ {
+                return false;
+            }
+        }
+        rects.push((col, row, col_span, row_span));
+    }
+    true
+}
+
 fn is_valid_layout_value(val: &serde_json::Value) -> bool {
     match val {
-        serde_json::Value::Array(arr) => arr.len() <= 32,
-        serde_json::Value::Object(map) => map
-            .get("pages")
-            .and_then(|p| p.as_array())
-            .map(|pages| (1..=12).contains(&pages.len()))
-            .unwrap_or(false),
         serde_json::Value::Null => true,
+        serde_json::Value::Array(arr) => is_valid_layout_items(arr),
+        serde_json::Value::Object(map) => {
+            let Some(pages) = map.get("pages").and_then(|p| p.as_array()) else {
+                return false;
+            };
+            if pages.is_empty() || pages.len() > 12 {
+                return false;
+            }
+            let mut seen_pages: HashSet<String> = HashSet::with_capacity(pages.len());
+            for (i, page) in pages.iter().enumerate() {
+                let Some(pobj) = page.as_object() else {
+                    return false;
+                };
+                let raw_id = pobj
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                let resolved_id = if !raw_id.is_empty() && !seen_pages.contains(raw_id) {
+                    raw_id.to_string()
+                } else {
+                    format!("page-{}", i + 1)
+                };
+                if !seen_pages.insert(resolved_id) {
+                    return false;
+                }
+                let Some(items) = pobj.get("items").and_then(|v| v.as_array()) else {
+                    return false;
+                };
+                if !is_valid_layout_items(items) {
+                    return false;
+                }
+            }
+            true
+        }
         _ => false,
     }
 }
@@ -1392,6 +1486,7 @@ fn spawn_poller(state: Arc<AppState>) {
                                     guard.seq += 1;
                                 }
                                 guard.last_snapshot = Some(snap);
+                                guard.last_full_at = Some(Instant::now());
                             } else {
                                 // Idle hardware-only tick: update hardware/spike metrics without blanking cached UI state
                                 if let Some(ref mut prev) = guard.last_snapshot {
@@ -3293,42 +3388,66 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     head_only,
                 )
             }
-            "/api/current" => match collect_full_snapshot(&state, true) {
-                Ok(snap) => {
+            "/api/current" => {
+                // Serve fresh cached snapshot from poller (< 2s) so clients cannot flood the sensor probe
+                let cached = {
+                    let guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard
+                        .last_full_at
+                        .map(|t| t.elapsed() < Duration::from_secs(2))
+                        .unwrap_or(false)
                     {
-                        let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.last_snapshot = Some(snap.clone());
-                        guard.last_error = None;
+                        guard.last_snapshot.clone()
+                    } else {
+                        None
                     }
-                    let body = serde_json::to_vec(&snap).unwrap_or_default();
-                    write_response(
-                        &mut stream,
-                        "200 OK",
-                        "application/json; charset=utf-8",
-                        "no-store",
-                        &body,
-                        keep_alive,
-                        head_only,
-                    )
-                }
-                Err(e) => {
-                    {
-                        let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.last_error = Some(e.clone());
+                };
+                let snap_res = match cached {
+                    Some(snap) => Ok(snap),
+                    None => match collect_full_snapshot(&state, true) {
+                        Ok(snap) => {
+                            let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.last_snapshot = Some(snap.clone());
+                            guard.last_full_at = Some(Instant::now());
+                            guard.last_error = None;
+                            guard.seq += 1;
+                            Ok(snap)
+                        }
+                        Err(e) => {
+                            let mut guard = state.live.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.last_error = Some(e.clone());
+                            Err(e)
+                        }
+                    },
+                };
+                match snap_res {
+                    Ok(snap) => {
+                        let body = serde_json::to_vec(&snap).unwrap_or_default();
+                        write_response(
+                            &mut stream,
+                            "200 OK",
+                            "application/json; charset=utf-8",
+                            "no-store",
+                            &body,
+                            keep_alive,
+                            head_only,
+                        )
                     }
-                    let body =
-                        serde_json::to_vec(&serde_json::json!({ "error": e })).unwrap_or_default();
-                    write_response(
-                        &mut stream,
-                        "503 Service Unavailable",
-                        "application/json; charset=utf-8",
-                        "no-store",
-                        &body,
-                        keep_alive,
-                        head_only,
-                    )
+                    Err(e) => {
+                        let body = serde_json::to_vec(&serde_json::json!({ "error": e }))
+                            .unwrap_or_default();
+                        write_response(
+                            &mut stream,
+                            "503 Service Unavailable",
+                            "application/json; charset=utf-8",
+                            "no-store",
+                            &body,
+                            keep_alive,
+                            head_only,
+                        )
+                    }
                 }
-            },
+            }
             "/api/history" => {
                 let range = query_param(query, "range").unwrap_or("24h");
                 let hist = get_history(range, &state.history_dir, &state.csv_cache);
@@ -3525,6 +3644,7 @@ fn main() {
                 clients: 0,
                 seq: 0,
                 last_snapshot: None,
+                last_full_at: None,
                 last_error: None,
                 buffer: VecDeque::with_capacity(MAX_LIVE_POINTS),
                 events: VecDeque::with_capacity(MAX_SSE_RING_EVENTS),
@@ -3848,5 +3968,66 @@ mod auth_tests {
             send_parse("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:3845\r\nContent-Length: 4\r\n\r\n"),
             Err(HeaderReadErr::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn layout_validator_matches_client_widget_bounds_uniqueness_and_overlap_rules() {
+        // Valid v2 config
+        let valid = serde_json::json!({
+            "version": 2,
+            "activePageId": "page-1",
+            "autoSwitch": false,
+            "pages": [{
+                "id": "page-1",
+                "name": "Main",
+                "items": [
+                    {"id": "cpu", "col": 1, "row": 1, "colSpan": 4, "rowSpan": 2},
+                    {"id": "gpu", "col": 5, "row": 1, "colSpan": 4, "rowSpan": 2}
+                ]
+            }]
+        });
+        assert!(is_valid_layout_value(&valid));
+        assert!(is_valid_layout_value(&serde_json::Value::Null));
+
+        // Duplicate widget ID -> rejected
+        let dup = serde_json::json!({
+            "pages": [{"id": "p1", "items": [
+                {"id": "cpu", "col": 1, "row": 1, "colSpan": 2, "rowSpan": 2},
+                {"id": "cpu", "col": 3, "row": 1, "colSpan": 2, "rowSpan": 2}
+            ]}]
+        });
+        assert!(!is_valid_layout_value(&dup));
+
+        // Unknown widget ID / negative col / non-int rowSpan -> rejected
+        let bogus = serde_json::json!({
+            "pages": [{"id": "p1", "items": [
+                {"id": "totally-made-up", "col": -5, "row": 1, "colSpan": 2, "rowSpan": "x"}
+            ]}]
+        });
+        assert!(!is_valid_layout_value(&bogus));
+
+        // Overlapping tiles -> rejected
+        let overlap = serde_json::json!({
+            "pages": [{"id": "p1", "items": [
+                {"id": "cpu", "col": 1, "row": 1, "colSpan": 4, "rowSpan": 2},
+                {"id": "gpu", "col": 4, "row": 2, "colSpan": 4, "rowSpan": 2}
+            ]}]
+        });
+        assert!(!is_valid_layout_value(&overlap));
+
+        // Out-of-bounds col+colSpan > 13 or below minColSpan (chart requires >= 2) -> rejected
+        let oob = serde_json::json!({
+            "pages": [{"id": "p1", "items": [
+                {"id": "cpu", "col": 11, "row": 1, "colSpan": 3, "rowSpan": 1}
+            ]}]
+        });
+        assert!(!is_valid_layout_value(&oob));
+
+        let too_small = serde_json::json!({
+            "pages": [{"id": "p1", "items": [
+                {"id": "chart", "col": 1, "row": 1, "colSpan": 1, "rowSpan": 1}
+            ]}]
+        });
+        assert!(!is_valid_layout_value(&too_small));
     }
 }

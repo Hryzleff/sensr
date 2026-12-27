@@ -424,5 +424,21 @@ fn e2e_real_binary_security_framing_pairing_and_lan_isolation() {
         "unknown /api/* fell through to SPA: {unknown_api}"
     );
 
+    // 9. POST /api/layout rejects malformed/overlapping/unknown widgets with 400
+    let bad_layout = r#"{"pages":[{"id":"p1","items":[{"id":"totally-made-up","col":-5,"row":1,"colSpan":2,"rowSpan":"x"}]}]}"#;
+    let bad_layout_resp = send_raw_http(
+        "127.0.0.1",
+        port,
+        &format!(
+            "POST /api/layout HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_layout}",
+            bad_layout.len()
+        ),
+    )
+    .unwrap();
+    assert!(
+        bad_layout_resp.starts_with("HTTP/1.1 400 Bad Request"),
+        "invalid layout was accepted: {bad_layout_resp}"
+    );
+
     assert!(srv.child.try_wait().unwrap().is_none(), "server died during E2E suite!");
 }

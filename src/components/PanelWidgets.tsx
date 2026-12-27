@@ -1647,21 +1647,22 @@ const NetworkWidget = React.memo(function NetworkWidget({
 
   const net = snapshot?.network
   const [history, setHistory] = React.useState<{
+    lastTs: number | undefined
     down: number[]
     up: number[]
     peakDown: number
     peakUp: number
-  }>({ down: [], up: [], peakDown: 0, peakUp: 0 })
+  }>({ lastTs: undefined, down: [], up: [], peakDown: 0, peakUp: 0 })
 
-  React.useEffect(() => {
-    if (!net) return
-    setHistory((prev) => ({
-      down: [...prev.down.slice(-59), net.downMbps],
-      up: [...prev.up.slice(-59), net.upMbps],
-      peakDown: Math.max(prev.peakDown, net.downMbps),
-      peakUp: Math.max(prev.peakUp, net.upMbps),
-    }))
-  }, [snapshot?.ts])
+  if (net && snapshot?.ts !== history.lastTs) {
+    setHistory({
+      lastTs: snapshot?.ts,
+      down: [...history.down.slice(-59), net.downMbps],
+      up: [...history.up.slice(-59), net.upMbps],
+      peakDown: Math.max(history.peakDown, net.downMbps),
+      peakUp: Math.max(history.peakUp, net.upMbps),
+    })
+  }
 
   if (effW < 135 && effH < 135) {
     return (

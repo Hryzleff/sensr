@@ -48,18 +48,20 @@ export function QrDialog({
 }: QrDialogProps) {
   const [copied, setCopied] = React.useState(false)
   const [pairUrl, setPairUrl] = React.useState<string | null>(null)
-  const [displayUrl, setDisplayUrl] = React.useState<string>(url)
+  const [mintedLanUrl, setMintedLanUrl] = React.useState<string | null>(null)
   const [minting, setMinting] = React.useState(false)
+  const [mintFailed, setMintFailed] = React.useState(false)
   const [revoking, setRevoking] = React.useState(false)
   const [revokeStatus, setRevokeStatus] = React.useState<"idle" | "ok" | "error">("idle")
 
   const mintPairCode = React.useCallback(async () => {
     if (!isLocalHost || !authEnabled) {
       setPairUrl(null)
-      setDisplayUrl(url)
+      setMintedLanUrl(null)
       return
     }
     setMinting(true)
+    setMintFailed(false)
     try {
       const res = await fetch("/api/pair-code", {
         method: "POST",
@@ -75,34 +77,72 @@ export function QrDialog({
           lanUrl?: string
           pairUrl?: string
         }
-        if (data.lanUrl) setDisplayUrl(data.lanUrl)
+        if (data.lanUrl) setMintedLanUrl(data.lanUrl)
         setPairUrl(data.pairUrl ?? null)
+      } else {
+        setMintFailed(true)
       }
     } catch {
-      // ignore network error; fallback to clean LAN url
+      setMintFailed(true)
     } finally {
       setMinting(false)
     }
-  }, [isLocalHost, authEnabled, url])
+  }, [isLocalHost, authEnabled])
 
   React.useEffect(() => {
-    setDisplayUrl(url)
-  }, [url])
-
-  React.useEffect(() => {
-    if (!open) {
-      setPairUrl(null)
-      setRevokeStatus("idle")
-      return
+    if (!open || !healthLoaded || !isLocalHost || !authEnabled) return
+    let cancelled = false
+    fetch("/api/pair-code", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Sensr-Requested": "1",
+      },
+      body: "{}",
+    })
+      .then(async (res) => {
+        if (cancelled) return
+        if (res.ok) {
+          const data = (await res.json()) as {
+            ok?: boolean
+            lanUrl?: string
+            pairUrl?: string
+          }
+          if (cancelled) return
+          if (data.lanUrl) setMintedLanUrl(data.lanUrl)
+          setPairUrl(data.pairUrl ?? null)
+          setMintFailed(false)
+        } else {
+          setMintFailed(true)
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setMintFailed(true)
+      })
+    return () => {
+      cancelled = true
     }
-    if (healthLoaded && isLocalHost && authEnabled) {
-      void mintPairCode()
-    }
-  }, [open, healthLoaded, isLocalHost, authEnabled, mintPairCode])
+  }, [open, healthLoaded, isLocalHost, authEnabled])
 
-  const shownUrl = displayUrl || url || window.location.origin
+  const handleOpenChange = React.useCallback(
+    (nextOpen: boolean) => {
+      if (!nextOpen) {
+        setPairUrl(null)
+        setMintedLanUrl(null)
+        setMintFailed(false)
+        setRevokeStatus("idle")
+      }
+      onOpenChange(nextOpen)
+    },
+    [onOpenChange]
+  )
+
+  const shownUrl = mintedLanUrl || url || window.location.origin
   const targetUrl = pairUrl || shownUrl
-  const loadingQr = !healthLoaded || (isLocalHost && authEnabled && minting && !pairUrl)
+  const loadingQr =
+    !healthLoaded ||
+    (open && isLocalHost && authEnabled && !pairUrl && !mintFailed) ||
+    (minting && !pairUrl)
 
   const qr = React.useMemo(() => {
     const res = encode(targetUrl, { ecc: "M", border: 2 })
@@ -171,7 +211,7 @@ export function QrDialog({
       : "Open QR on the host PC to pair additional devices"
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="sm:max-w-xs">
         <DialogHeader>
           <DialogTitle>Open on tablet or phone</DialogTitle>

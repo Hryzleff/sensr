@@ -391,17 +391,12 @@ const MediaPane = React.memo(function MediaPane({
   className?: string
 }) {
   const media = React.useSyncExternalStore(deckStore.subscribeMedia, deckStore.getMedia)
-  const [thumbBroken, setThumbBroken] = React.useState(false)
-  const [thumbLoaded, setThumbLoaded] = React.useState(false)
   const ver = media?.thumbVer ?? 0
-  const imgRef = React.useRef<HTMLImageElement>(null)
+  const [brokenVer, setBrokenVer] = React.useState(-1)
+  const [loadedVer, setLoadedVer] = React.useState(-1)
 
-  React.useEffect(() => {
-    setThumbBroken(false)
-    const el = imgRef.current
-    setThumbLoaded(Boolean(el && el.complete && el.naturalWidth > 0))
-  }, [ver])
-
+  const thumbBroken = brokenVer === ver
+  const thumbLoaded = loadedVer === ver
   const playing = media?.playing ?? false
   const showArt = ver > 0 && !thumbBroken
   const sources = media?.sources ?? EMPTY_SOURCES
@@ -421,12 +416,11 @@ const MediaPane = React.memo(function MediaPane({
       {showArt && (
         <>
           <img
-            ref={imgRef}
             key={ver}
             src={`/api/media/thumb?v=${ver}`}
             alt=""
-            onLoad={() => setThumbLoaded(true)}
-            onError={() => setThumbBroken(true)}
+            onLoad={() => setLoadedVer(ver)}
+            onError={() => setBrokenVer(ver)}
             className={cn(
               "pointer-events-none absolute inset-0 size-full object-cover transition-opacity duration-300 ease-out",
               thumbLoaded ? "opacity-100" : "opacity-0"

@@ -101,12 +101,12 @@ export function DynamicPill({
 
   // Avoid flashing "Offline" during the first ~2.5s of initial SSE connect
   React.useEffect(() => {
-    if (connected || paused) {
-      setOfflineConfirmed(false)
-      return
-    }
+    if (connected || paused) return
     const id = window.setTimeout(() => setOfflineConfirmed(true), 2500)
-    return () => window.clearTimeout(id)
+    return () => {
+      window.clearTimeout(id)
+      setOfflineConfirmed(false)
+    }
   }, [connected, paused])
 
   React.useEffect(() => {
@@ -122,7 +122,7 @@ export function DynamicPill({
     return () => document.removeEventListener("fullscreenchange", onFs)
   }, [])
 
-  const isOffline = Boolean(streamError) || offlineConfirmed
+  const isOffline = Boolean(streamError) || (!connected && !paused && offlineConfirmed)
   const hasAlert = alerts.length > 0
   const pinned = editMode || hasAlert || isOffline
   const visible = open || pinned

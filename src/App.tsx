@@ -282,7 +282,6 @@ export default function App() {
   // Real-time SSE stream (1s)
   React.useEffect(() => {
     if (paused || authExpired) {
-      setConnected(false)
       return
     }
     const es = new EventSource("/api/stream")
@@ -414,7 +413,10 @@ export default function App() {
         void fetchHealth()
       }
     }
-    return () => es.close()
+    return () => {
+      es.close()
+      setConnected(false)
+    }
   }, [paused, authExpired, fetchHealth])
 
   const loadHistory = React.useCallback(async (targetRange: RangeKey) => {
@@ -433,14 +435,60 @@ export default function App() {
   }, [])
 
   React.useEffect(() => {
-    if (range !== "live") void loadHistory(range)
-  }, [range, loadHistory])
+    if (range === "live") return
+    let cancelled = false
+    fetch(`/api/history?range=${range}`)
+      .then(async (res) => {
+        if (cancelled) return
+        if (res.status === 401) {
+          setAuthExpired(true)
+          return
+        }
+        if (res.ok) {
+          const data = (await res.json()) as HistoryResponse
+          if (!cancelled) setHistory(data)
+        }
+      })
+      .catch(() => {
+        // ignore transient network errors
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [range])
 
   React.useEffect(() => {
-    void fetchHealth()
-    const id = setInterval(() => void fetchHealth(), 15000)
-    return () => clearInterval(id)
-  }, [fetchHealth])
+    let cancelled = false
+    const poll = () => {
+      fetch("/api/health")
+        .then(async (res) => {
+          if (cancelled) return
+          if (res.status === 401) {
+            setAuthExpired(true)
+            setConnected(false)
+            return
+          }
+          if (res.ok) {
+            const data = (await res.json()) as HealthResponse
+            if (!cancelled) {
+              setAuthExpired(false)
+              setHealth(data)
+            }
+          }
+        })
+        .catch(() => {
+          // ignore transient network errors
+        })
+    }
+    poll()
+    const id = setInterval(poll, 15000)
+    return () => {
+      cancelled = true
+      clearInterval(id)
+    }
+  }, [])
+
+  const isHistoryLoading = historyLoading || (range !== "live" && history?.range !== range)
 
   const handleSwitchToFull = React.useCallback(() => {
     setViewMode("full")
@@ -748,7 +796,7 @@ export default function App() {
         paused={paused}
         onTogglePause={() => setPaused((p) => !p)}
         showRefresh={range !== "live"}
-        refreshing={historyLoading}
+        refreshing={isHistoryLoading}
         onRefresh={() => void loadHistory(range)}
         health={health}
       />
@@ -1030,7 +1078,7 @@ export default function App() {
             <CardContent>
               {activePoints.length === 0 ? (
                 <div className="flex h-72 items-center justify-center rounded-lg border border-dashed text-sm text-muted-foreground">
-                  {historyLoading ? "Loading…" : "Waiting for data…"}
+                  {isHistoryLoading ? "Loading…" : "Waiting for data…"}
                 </div>
               ) : chartMode === "temp" ? (
                 <ChartContainer config={TEMP_CHART_CONFIG} className="aspect-auto h-72 w-full">
