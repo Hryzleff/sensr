@@ -57,6 +57,7 @@ const PAWNIO_SUBKEY: PCWSTR = w!("SYSTEM\\CurrentControlSet\\Services\\PawnIO");
 struct TrayContext {
     port: u16,
     lan_url_fn: fn(u16) -> String,
+    auth_token: Option<String>,
     hicon_raw: isize,
     taskbar_created_msg: u32,
 }
@@ -67,6 +68,13 @@ impl TrayContext {
     }
     fn lan_url(&self) -> String {
         (self.lan_url_fn)(self.port)
+    }
+    fn pair_url(&self) -> String {
+        let lan = self.lan_url();
+        match self.auth_token.as_deref() {
+            Some(tok) => format!("{lan}/?token={tok}"),
+            None => lan,
+        }
     }
 }
 
@@ -400,7 +408,11 @@ fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
         let open_lbl = to_wide(&format!("Open Sensr (localhost:{})", ctx.port));
         let elev_lbl = to_wide("Run as Administrator (CPU & Fans)");
         let qr_lbl = to_wide("Show LAN QR Code");
-        let copy_lbl = to_wide(&format!("Copy LAN URL ({lan})"));
+        let copy_lbl = if ctx.auth_token.is_some() {
+            to_wide(&format!("Copy LAN Pair Link ({lan})"))
+        } else {
+            to_wide(&format!("Copy LAN URL ({lan})"))
+        };
         let auto_lbl = to_wide("Start with Windows");
         let quit_lbl = to_wide("Quit Sensr");
 
@@ -452,7 +464,7 @@ fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
                 trigger_elevated_relaunch(false);
             }
             ID_QR => open_url(&format!("http://127.0.0.1:{}/?qr=1", ctx.port)),
-            ID_COPY => copy_to_clipboard(&lan),
+            ID_COPY => copy_to_clipboard(&ctx.pair_url()),
             ID_AUTOSTART => set_autostart(!is_autostart_enabled()),
             ID_QUIT => {
                 cleanup_tray_icon();
@@ -496,7 +508,12 @@ unsafe extern "system" fn tray_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-pub fn run_tray_loop(port: u16, lan_url_fn: fn(u16) -> String, open_on_start: bool) {
+pub fn run_tray_loop(
+    port: u16,
+    lan_url_fn: fn(u16) -> String,
+    auth_token: Option<String>,
+    open_on_start: bool,
+) {
     unsafe {
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
         let class_name = w!("SensrTrayHiddenWindow");
@@ -533,6 +550,7 @@ pub fn run_tray_loop(port: u16, lan_url_fn: fn(u16) -> String, open_on_start: bo
         let _ = TRAY_CTX.set(TrayContext {
             port,
             lan_url_fn,
+            auth_token,
             hicon_raw: hicon.0 as isize,
             taskbar_created_msg,
         });

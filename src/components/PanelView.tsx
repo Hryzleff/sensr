@@ -58,7 +58,7 @@ interface PanelViewProps {
   onCycleTheme: () => void
   onSwitchToFull: () => void
   onOpenQr: () => void
-  onElevate: () => void
+  onElevate?: () => void
   health: HealthResponse | null
   onMediaAction: (action: MediaAction, sourceId?: string) => void
   onAudioChange: (patch: AudioPatch) => void

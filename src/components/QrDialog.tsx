@@ -15,13 +15,15 @@ interface QrDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   url: string
+  pairUrl?: string
 }
 
-export function QrDialog({ open, onOpenChange, url }: QrDialogProps) {
+export function QrDialog({ open, onOpenChange, url, pairUrl }: QrDialogProps) {
   const [copied, setCopied] = React.useState(false)
+  const targetUrl = pairUrl || url || window.location.origin
 
   const qr = React.useMemo(() => {
-    const res = encode(url || window.location.origin, { ecc: "M", border: 2 })
+    const res = encode(targetUrl, { ecc: "M", border: 2 })
     const paths: string[] = []
     for (let y = 0; y < res.size; y++) {
       const row = res.data[y]
@@ -30,11 +32,11 @@ export function QrDialog({ open, onOpenChange, url }: QrDialogProps) {
       }
     }
     return { size: res.size, d: paths.join("") }
-  }, [url])
+  }, [targetUrl])
 
   const copyUrl = async () => {
     try {
-      await navigator.clipboard.writeText(url)
+      await navigator.clipboard.writeText(targetUrl)
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1800)
     } catch {
@@ -47,7 +49,11 @@ export function QrDialog({ open, onOpenChange, url }: QrDialogProps) {
       <DialogContent className="sm:max-w-xs">
         <DialogHeader>
           <DialogTitle>Open on tablet or phone</DialogTitle>
-          <DialogDescription>Scan on the same Wi-Fi network</DialogDescription>
+          <DialogDescription>
+            {pairUrl
+              ? "Scan on the same Wi-Fi — pairs automatically"
+              : "Scan on the same Wi-Fi network"}
+          </DialogDescription>
         </DialogHeader>
 
         <div className="flex flex-col items-center gap-3.5 pt-1">

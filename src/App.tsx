@@ -605,6 +605,12 @@ export default function App() {
   const gpuAlert = alerts.some((a) => a.id.startsWith("gpu"))
 
   const lanUrl = health?.lanUrl || window.location.origin
+  const isLocalHost =
+    window.location.hostname === "127.0.0.1" ||
+    window.location.hostname === "localhost" ||
+    window.location.hostname === "::1" ||
+    window.location.hostname === "[::1]"
+  const elevateHandler = isLocalHost ? () => void handleElevate() : undefined
 
   if (viewMode === "panel") {
     return (
@@ -622,13 +628,13 @@ export default function App() {
           onCycleTheme={cycleTheme}
           onSwitchToFull={handleSwitchToFull}
           onOpenQr={() => setQrOpen(true)}
-          onElevate={() => void handleElevate()}
+          onElevate={elevateHandler}
           health={health}
           onMediaAction={handleMediaAction}
           onAudioChange={handleAudioChange}
           onSystemAction={handleSystemAction}
         />
-        <QrDialog open={qrOpen} onOpenChange={setQrOpen} url={lanUrl} />
+        <QrDialog open={qrOpen} onOpenChange={setQrOpen} url={lanUrl} pairUrl={health?.pairUrl} />
       </>
     )
   }
@@ -644,7 +650,7 @@ export default function App() {
         onCycleTheme={cycleTheme}
         onToggleMode={() => setViewMode("panel")}
         onOpenQr={() => setQrOpen(true)}
-        onElevate={() => void handleElevate()}
+        onElevate={elevateHandler}
         paused={paused}
         onTogglePause={() => setPaused((p) => !p)}
         showRefresh={range !== "live"}
@@ -652,7 +658,7 @@ export default function App() {
         onRefresh={() => void loadHistory(range)}
         health={health}
       />
-      <QrDialog open={qrOpen} onOpenChange={setQrOpen} url={lanUrl} />
+      <QrDialog open={qrOpen} onOpenChange={setQrOpen} url={lanUrl} pairUrl={health?.pairUrl} />
 
       <div className="mx-auto flex max-w-7xl flex-col gap-5 px-4 py-5 sm:px-6 lg:px-8">
         {/* Active Thermal Alerts */}
@@ -677,10 +683,16 @@ export default function App() {
             <ShieldIcon />
             <AlertTitle>CPU &amp; fan sensors need Administrator</AlertTitle>
             <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-              <span>GPU, RAM, drives, processes and media work as-is. Elevate once for full sensors.</span>
-              <Button size="xs" variant="secondary" onClick={() => void handleElevate()}>
-                Restart as Admin
-              </Button>
+              <span>
+                {isLocalHost
+                  ? "GPU, RAM, drives, processes and media work as-is. Elevate once for full sensors."
+                  : "GPU, RAM, drives, processes and media work as-is. Elevate once on the host PC for full sensors."}
+              </span>
+              {elevateHandler && (
+                <Button size="xs" variant="secondary" onClick={elevateHandler}>
+                  Restart as Admin
+                </Button>
+              )}
             </AlertDescription>
           </Alert>
         )}

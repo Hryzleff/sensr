@@ -32,7 +32,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -225,6 +225,9 @@ struct HealthResponse {
     last_error: Option<String>,
     lan_url: String,
     port: u16,
+    auth_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pair_url: Option<String>,
 }
 
 pub fn current_lan_url(port: u16) -> String {
@@ -1070,6 +1073,7 @@ struct AppState {
     started_at: Instant,
     port: u16,
     elevated: bool,
+    auth_token: Option<String>,
     dist_override: Option<PathBuf>,
     history_dir: PathBuf,
     layout_path: PathBuf,
@@ -1337,11 +1341,237 @@ fn mime_for(ext: &str) -> &'static str {
     }
 }
 
-fn write_response(
+const PAIRING_REQUIRED_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Sensr — Pairing Required</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;min-height:100dvh;display:grid;place-items:center;padding:24px;background:#09090b;color:#fafafa;font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{width:100%;max-width:400px;background:#111114;border:1px solid #27272a;border-radius:16px;padding:24px;box-shadow:0 16px 40px rgba(0,0,0,.45)}
+h1{margin:0 0 8px;font-size:18px;font-weight:600;letter-spacing:-.01em}
+p{margin:0 0 12px;color:#a1a1aa}
+code{background:#18181b;border:1px solid #27272a;border-radius:6px;padding:1px 6px;font-size:12px;color:#e4e4e7}
+details{margin-top:16px;border-top:1px solid #27272a;padding-top:12px}
+summary{cursor:pointer;color:#a1a1aa;font-size:13px;user-select:none}
+form{display:flex;gap:8px;margin-top:10px}
+input{flex:1;min-width:0;background:#09090b;border:1px solid #27272a;border-radius:8px;padding:8px 10px;color:#fafafa;font:13px ui-monospace,SFMono-Regular,Consolas,monospace}
+button{background:#fafafa;color:#09090b;border:0;border-radius:8px;padding:8px 14px;font-weight:600;font-size:13px;cursor:pointer}
+</style>
+</head>
+<body>
+<main>
+<h1>Pairing required</h1>
+<p>This device is not paired with Sensr yet. On the host PC, open the Sensr tray icon &rarr; <strong>Show LAN QR Code</strong> (or click the QR icon in the top pill) and scan it with this device.</p>
+<p>Scanning sets a local browser cookie automatically &mdash; no PIN needed.</p>
+<details>
+<summary>Enter pairing token manually</summary>
+<form method="get" action="/">
+<input name="token" placeholder="32-char token from auth.token" autocomplete="off" spellcheck="false" required>
+<button type="submit">Pair</button>
+</form>
+</details>
+</main>
+</body>
+</html>"#;
+
+#[cfg(target_os = "windows")]
+fn fill_random_bytes(buf: &mut [u8]) -> Result<(), String> {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut std::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(format!("BCryptGenRandom failed: 0x{:08x}", status as u32))
+    }
+}
+
+#[cfg(unix)]
+fn fill_random_bytes(buf: &mut [u8]) -> Result<(), String> {
+    let mut f = fs::File::open("/dev/urandom").map_err(|e| e.to_string())?;
+    f.read_exact(buf).map_err(|e| e.to_string())
+}
+
+fn load_or_create_auth_token(data_dir: &Path) -> String {
+    let path = data_dir.join("auth.token");
+    if let Ok(raw) = fs::read_to_string(&path) {
+        let trimmed = raw.trim();
+        if (32..=128).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return trimmed.to_ascii_lowercase();
+        }
+    }
+
+    let mut bytes = [0u8; 16];
+    fill_random_bytes(&mut bytes).expect("OS CSPRNG unavailable");
+    let mut token = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut token, "{b:02x}");
+    }
+
+    let _ = fs::create_dir_all(data_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if let Ok(mut f) = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            let _ = f.write_all(token.as_bytes());
+            let _ = f.write_all(b"\n");
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fs::write(&path, format!("{token}\n"));
+    }
+
+    token
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_loopback_peer(stream: &TcpStream) -> bool {
+    match stream.peer_addr() {
+        Ok(SocketAddr::V4(v4)) => v4.ip().is_loopback(),
+        Ok(SocketAddr::V6(v6)) => {
+            v6.ip().is_loopback() || v6.ip().to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v)
+}
+
+fn extract_cookie<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    let raw = headers.get("cookie")?;
+    for part in raw.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            if k.trim() == name {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
+fn extract_bearer(headers: &HashMap<String, String>) -> Option<&str> {
+    let raw = headers.get("authorization")?.trim();
+    if raw.len() > 7 && raw[..7].eq_ignore_ascii_case("bearer ") {
+        let tok = raw[7..].trim();
+        if !tok.is_empty() {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+fn is_token_authorized(headers: &HashMap<String, String>, expected: &str) -> bool {
+    let exp = expected.as_bytes();
+    if let Some(cookie) = extract_cookie(headers, "sensr_auth") {
+        if ct_eq(cookie.as_bytes(), exp) {
+            return true;
+        }
+    }
+    if let Some(bearer) = extract_bearer(headers) {
+        if ct_eq(bearer.as_bytes(), exp) {
+            return true;
+        }
+    }
+    false
+}
+
+fn url_authority(url: &str) -> Option<&str> {
+    let rest = if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        &url[7..]
+    } else if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        &url[8..]
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        None
+    } else {
+        Some(authority)
+    }
+}
+
+fn is_same_origin_post(headers: &HashMap<String, String>) -> bool {
+    if let Some(sfs) = headers.get("sec-fetch-site") {
+        let v = sfs.trim().to_ascii_lowercase();
+        if v != "same-origin" && v != "none" {
+            return false;
+        }
+    }
+    if let Some(origin) = headers.get("origin") {
+        let Some(host) = headers.get("host").map(|h| h.trim()).filter(|h| !h.is_empty()) else {
+            return false;
+        };
+        let Some(origin_auth) = url_authority(origin.trim()) else {
+            return false;
+        };
+        if !origin_auth.eq_ignore_ascii_case(host) {
+            return false;
+        }
+    } else if let Some(referer) = headers.get("referer") {
+        let Some(host) = headers.get("host").map(|h| h.trim()).filter(|h| !h.is_empty()) else {
+            return false;
+        };
+        let Some(ref_auth) = url_authority(referer.trim()) else {
+            return false;
+        };
+        if !ref_auth.eq_ignore_ascii_case(host) {
+            return false;
+        }
+    }
+    true
+}
+
+fn write_response_with_headers(
     stream: &mut TcpStream,
     status: &str,
     content_type: &str,
     cache: &str,
+    extra_headers: &str,
     body: &[u8],
     keep_alive: bool,
     head_only: bool,
@@ -1352,7 +1582,7 @@ fn write_response(
         "Connection: close"
     };
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\n{conn}\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\n{extra_headers}{conn}\r\n\r\n",
         body.len()
     );
     if stream.write_all(header.as_bytes()).is_err() {
@@ -1362,6 +1592,27 @@ fn write_response(
         return false;
     }
     true
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    cache: &str,
+    body: &[u8],
+    keep_alive: bool,
+    head_only: bool,
+) -> bool {
+    write_response_with_headers(
+        stream,
+        status,
+        content_type,
+        cache,
+        "",
+        body,
+        keep_alive,
+        head_only,
+    )
 }
 
 fn serve_static(
@@ -1566,10 +1817,22 @@ fn read_http_request(stream: &mut TcpStream, carry: &mut Vec<u8>) -> Option<Pars
     let method = parts.next()?.to_string();
     let target = parts.next()?.to_string();
 
-    let mut headers = HashMap::new();
+    let mut headers: HashMap<String, String> = HashMap::new();
     for ln in lines {
         if let Some((k, v)) = ln.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "cookie" {
+                headers
+                    .entry(key)
+                    .and_modify(|existing| {
+                        existing.push_str("; ");
+                        existing.push_str(val);
+                    })
+                    .or_insert_with(|| val.to_string());
+            } else {
+                headers.insert(key, val.to_string());
+            }
         }
     }
 
@@ -1605,6 +1868,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let is_loopback = is_loopback_peer(&stream);
 
     let mut carry = Vec::new();
     for _ in 0..512 {
@@ -1620,7 +1884,83 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         let head_only = req.method == "HEAD";
         let (path, query) = req.target.split_once('?').unwrap_or((&req.target, ""));
 
+        // Zero-friction QR pairing: GET /?token=<secret> sets HttpOnly SameSite=Lax cookie and strips token via 302
+        if (req.method == "GET" || head_only) && path == "/" {
+            if let (Some(expected), Some(provided)) =
+                (state.auth_token.as_deref(), query_param(query, "token"))
+            {
+                if ct_eq(provided.as_bytes(), expected.as_bytes()) {
+                    let extra = format!(
+                        "Location: /\r\nSet-Cookie: sensr_auth={expected}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000\r\n"
+                    );
+                    let ok = write_response_with_headers(
+                        &mut stream,
+                        "302 Found",
+                        "text/plain; charset=utf-8",
+                        "no-store",
+                        &extra,
+                        b"",
+                        keep_alive,
+                        head_only,
+                    );
+                    if !ok || !keep_alive {
+                        return;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let authorized = match state.auth_token.as_deref() {
+            None => true,
+            Some(tok) => is_loopback || is_token_authorized(&req.headers, tok),
+        };
+
+        if !authorized {
+            let ok = if path.starts_with("/api/") {
+                write_response_with_headers(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "application/json; charset=utf-8",
+                    "no-store",
+                    "WWW-Authenticate: Bearer realm=\"Sensr\"\r\n",
+                    br#"{"ok":false,"error":"unauthorized: scan QR code on host to pair"}"#,
+                    keep_alive,
+                    head_only,
+                )
+            } else {
+                write_response(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "text/html; charset=utf-8",
+                    "no-store",
+                    PAIRING_REQUIRED_HTML.as_bytes(),
+                    keep_alive,
+                    head_only,
+                )
+            };
+            if !ok || !keep_alive {
+                return;
+            }
+            continue;
+        }
+
         if req.method == "POST" {
+            if !is_same_origin_post(&req.headers) {
+                let ok = write_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json; charset=utf-8",
+                    "no-store",
+                    br#"{"ok":false,"error":"cross-origin request blocked"}"#,
+                    keep_alive,
+                    false,
+                );
+                if !ok || !keep_alive {
+                    return;
+                }
+                continue;
+            }
             let ok = match path {
                 "/api/control/media" => {
                     let Ok(cmd) = serde_json::from_slice::<MediaCmdBody>(&req.body) else {
@@ -1840,21 +2180,33 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     }
                 }
                 "/api/elevate" => {
-                    if !state.elevated {
-                        let _ = thread::Builder::new().name("elevate".into()).spawn(|| {
-                            thread::sleep(Duration::from_millis(120));
-                            platform::trigger_elevated_relaunch(false);
-                        });
+                    if !is_loopback {
+                        write_response(
+                            &mut stream,
+                            "403 Forbidden",
+                            "application/json; charset=utf-8",
+                            "no-store",
+                            br#"{"ok":false,"error":"elevation allowed from localhost only"}"#,
+                            keep_alive,
+                            false,
+                        )
+                    } else {
+                        if !state.elevated {
+                            let _ = thread::Builder::new().name("elevate".into()).spawn(|| {
+                                thread::sleep(Duration::from_millis(120));
+                                platform::trigger_elevated_relaunch(false);
+                            });
+                        }
+                        write_response(
+                            &mut stream,
+                            "200 OK",
+                            "application/json; charset=utf-8",
+                            "no-store",
+                            br#"{"ok":true}"#,
+                            keep_alive,
+                            false,
+                        )
                     }
-                    write_response(
-                        &mut stream,
-                        "200 OK",
-                        "application/json; charset=utf-8",
-                        "no-store",
-                        br#"{"ok":true}"#,
-                        keep_alive,
-                        false,
-                    )
                 }
                 _ => write_response(
                     &mut stream,
@@ -1894,6 +2246,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             "/api/health" => {
                 let (ws_mb, priv_mb) = process_memory_mb();
                 let guard = state.live.lock().unwrap();
+                let lan_url = current_lan_url(state.port);
+                let pair_url = state
+                    .auth_token
+                    .as_deref()
+                    .map(|tok| format!("{lan_url}/?token={tok}"));
                 let resp = HealthResponse {
                     ok: true,
                     uptime_sec: state.started_at.elapsed().as_secs(),
@@ -1904,8 +2261,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     elevated: state.elevated,
                     pawnio_installed: platform::is_pawnio_installed(),
                     last_error: guard.last_error.clone(),
-                    lan_url: current_lan_url(state.port),
+                    lan_url,
                     port: state.port,
+                    auth_enabled: state.auth_token.is_some(),
+                    pair_url,
                 };
                 let body = serde_json::to_vec(&resp).unwrap_or_default();
                 write_response(
@@ -2071,6 +2430,7 @@ fn main() {
 
     let elevating = args.iter().any(|a| a == "--elevating");
     let open_on_start = !args.iter().any(|a| a == "--silent" || a == "--no-open");
+    let no_auth = args.iter().any(|a| a == "--no-auth");
 
     let port: u16 = env::var("PORT")
         .ok()
@@ -2108,6 +2468,11 @@ fn main() {
     let spikes_path = data_dir.join("spikes.json");
     let layout_path = data_dir.join("panel-layout.json");
     let initial_layout = load_saved_layout(&layout_path);
+    let auth_token = if no_auth {
+        None
+    } else {
+        Some(load_or_create_auth_token(&data_dir))
+    };
 
     let bind_attempts = if elevating { 30 } else { 1 };
     let mut listener = None;
@@ -2133,6 +2498,7 @@ fn main() {
             started_at: Instant::now(),
             port,
             elevated,
+            auth_token: auth_token.clone(),
             dist_override,
             history_dir,
             layout_path,
@@ -2194,5 +2560,82 @@ fn main() {
             }
         });
 
-    platform::run_main_loop(port, current_lan_url, open_on_start);
+    platform::run_main_loop(port, current_lan_url, auth_token, open_on_start);
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+
+    #[test]
+    fn constant_time_eq_works() {
+        assert!(ct_eq(b"abcdef0123456789", b"abcdef0123456789"));
+        assert!(!ct_eq(b"abcdef0123456789", b"abcdef0123456780"));
+        assert!(!ct_eq(b"short", b"longer"));
+    }
+
+    #[test]
+    fn extracts_cookie_and_bearer() {
+        let mut h = HashMap::new();
+        h.insert("cookie".into(), "foo=bar; sensr_auth=deadbeef1234; baz=1".into());
+        assert_eq!(extract_cookie(&h, "sensr_auth"), Some("deadbeef1234"));
+        assert!(is_token_authorized(&h, "deadbeef1234"));
+        assert!(!is_token_authorized(&h, "wrongtoken00"));
+
+        let mut hb = HashMap::new();
+        hb.insert("authorization".into(), "Bearer cafebabe99".into());
+        assert_eq!(extract_bearer(&hb), Some("cafebabe99"));
+        assert!(is_token_authorized(&hb, "cafebabe99"));
+        assert!(!is_token_authorized(&hb, "other"));
+    }
+
+    #[test]
+    fn csrf_guard_blocks_cross_origin_and_allows_same_origin() {
+        // Same-origin browser POST
+        let mut same = HashMap::new();
+        same.insert("host".into(), "192.168.1.42:3845".into());
+        same.insert("origin".into(), "http://192.168.1.42:3845".into());
+        same.insert("sec-fetch-site".into(), "same-origin".into());
+        assert!(is_same_origin_post(&same));
+
+        // Cross-origin evil website hitting localhost
+        let mut evil = HashMap::new();
+        evil.insert("host".into(), "127.0.0.1:3845".into());
+        evil.insert("origin".into(), "https://evil.example".into());
+        evil.insert("sec-fetch-site".into(), "cross-site".into());
+        assert!(!is_same_origin_post(&evil));
+
+        // Origin: null (sandboxed iframe)
+        let mut null_orig = HashMap::new();
+        null_orig.insert("host".into(), "127.0.0.1:3845".into());
+        null_orig.insert("origin".into(), "null".into());
+        assert!(!is_same_origin_post(&null_orig));
+
+        // Sec-Fetch-Site: cross-site without Origin
+        let mut sfs_cross = HashMap::new();
+        sfs_cross.insert("host".into(), "127.0.0.1:3845".into());
+        sfs_cross.insert("sec-fetch-site".into(), "cross-site".into());
+        assert!(!is_same_origin_post(&sfs_cross));
+
+        // CLI / curl POST with no browser Origin/Referer/Sec-Fetch-Site headers
+        let mut cli = HashMap::new();
+        cli.insert("host".into(), "127.0.0.1:3845".into());
+        assert!(is_same_origin_post(&cli));
+    }
+
+    #[test]
+    fn auth_token_generates_and_persists() {
+        let dir = env::temp_dir().join(format!(
+            "sensr_auth_test_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let t1 = load_or_create_auth_token(&dir);
+        assert_eq!(t1.len(), 32);
+        assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()));
+        let t2 = load_or_create_auth_token(&dir);
+        assert_eq!(t1, t2);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

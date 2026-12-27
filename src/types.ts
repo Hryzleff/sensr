@@ -251,4 +251,6 @@ export interface HealthResponse {
   lastError: string | null
   lanUrl?: string
   port?: number
+  authEnabled?: boolean
+  pairUrl?: string
 }

@@ -1416,7 +1416,12 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
     SHUTDOWN.store(true, Ordering::SeqCst);
 }
 
-pub fn run_main_loop(port: u16, lan_url_fn: fn(u16) -> String, open_on_start: bool) {
+pub fn run_main_loop(
+    port: u16,
+    lan_url_fn: fn(u16) -> String,
+    auth_token: Option<String>,
+    open_on_start: bool,
+) {
     SHUTDOWN.store(false, Ordering::SeqCst);
     unsafe {
         libc::signal(
@@ -1434,6 +1439,11 @@ pub fn run_main_loop(port: u16, lan_url_fn: fn(u16) -> String, open_on_start: bo
     println!("Sensr running:");
     println!("  Local: {local_url}");
     println!("  LAN:   {lan_url}");
+    if let Some(tok) = &auth_token {
+        println!("  Pair:  {lan_url}/?token={tok}");
+    } else {
+        println!("  Auth:  disabled (--no-auth)");
+    }
     println!("Press Ctrl+C to stop.");
 
     if open_on_start {

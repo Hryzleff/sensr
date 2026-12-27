@@ -95,8 +95,13 @@ pub fn trigger_elevated_relaunch(open_on_start: bool) {
     let _ = crate::tray::trigger_elevated_relaunch(open_on_start);
 }
 
-pub fn run_main_loop(port: u16, lan_url_fn: fn(u16) -> String, open_on_start: bool) {
-    crate::tray::run_tray_loop(port, lan_url_fn, open_on_start);
+pub fn run_main_loop(
+    port: u16,
+    lan_url_fn: fn(u16) -> String,
+    auth_token: Option<String>,
+    open_on_start: bool,
+) {
+    crate::tray::run_tray_loop(port, lan_url_fn, auth_token, open_on_start);
 }
 
 pub fn manage_autostart(enable: bool) -> Result<(), String> {
